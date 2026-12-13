@@ -37,7 +37,7 @@ enum AppStorageUsage {
         await Task.detached(priority: .utility) { availableCapacityOnCurrentVolume() }.value
     }
 
-    private static func availableCapacityOnCurrentVolume() -> Int64? {
+    static func availableCapacityOnCurrentVolume() -> Int64? {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         guard let values = try? root.resourceValues(forKeys: [
             .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey

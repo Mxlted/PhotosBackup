@@ -238,6 +238,51 @@ final class BackupScopePersistenceTests: XCTestCase {
         XCTAssertNotNil(tracker.coverage(for: narrower))
     }
 
+    func testBurstOptInForcesEnumerationWithoutForgettingTheRepresentative() {
+        let (tracker, _) = tracker()
+        let original = descriptor(tracker)
+        tracker.commit(scan(tracker, scope: original))
+        var rules = BackupSelectionRules()
+        rules.includeAllBurstFrames = true
+        let expanded = descriptor(tracker, rules: rules)
+        XCTAssertTrue(tracker.requiresFullScan(for: expanded))
+        XCTAssertNil(tracker.coverage(for: expanded))
+        XCTAssertNil(tracker.lastSuccessfulScan(for: expanded))
+        let extra = MediaSource.asset(localIdentifier: "other-frame")
+        let revision = PhotoLibraryChangeTracker.AssetRevision(modified: Date(timeIntervalSince1970: 1), hasAdjustments: false)
+        let next = tracker.makeScan(sources: [.asset(localIdentifier: "a"), extra],
+                                    revisions: ["a": revision, "other-frame": revision],
+                                    context: expanded.fingerprint, scope: expanded)
+        XCTAssertEqual(next.editedSources, [extra])
+    }
+
+    func testInaccessibleOrOutdatedScopeCannotReplaceTheLastDurableScan() async throws {
+        let (tracker, url) = tracker()
+        let prior = descriptor(tracker)
+        XCTAssertTrue(tracker.commit(scan(tracker, scope: prior)))
+        let saved = try Data(contentsOf: url)
+        let denied = tracker.scope(selectedAlbumIDs: ["album"], accountIdentifier: "account", authorization: 2)
+        let inaccessible = await tracker.scan(scope: denied, forceFullScan: true)
+        XCTAssertNil(inaccessible.coverage)
+        XCTAssertFalse(tracker.commit(inaccessible))
+        tracker.invalidateCoverage()
+        let stale = await tracker.scan(scope: prior)
+        XCTAssertTrue(stale.sources.isEmpty)
+        XCTAssertFalse(tracker.commit(stale))
+        XCTAssertEqual(try Data(contentsOf: url), saved)
+    }
+
+    func testLimitedAccessAndMissingMetadataCannotRelyOnAnEmptyHistoryBatch() {
+        let (tracker, _) = tracker()
+        let limited = tracker.scope(selectedAlbumIDs: ["album"], accountIdentifier: "account", authorization: 4)
+        tracker.commit(scan(tracker, scope: limited))
+        XCTAssertTrue(tracker.requiresFullScan(for: limited))
+        let full = descriptor(tracker)
+        let manifest = BackupScopeManifest(scope: full, scannedAt: Date(), assets: [], excludedCount: 0, unavailableMetadataCount: 1)
+        tracker.commit(tracker.makeScan(sources: [], revisions: [:], context: full.fingerprint, scope: full, manifest: manifest))
+        XCTAssertTrue(tracker.requiresFullScan(for: full))
+    }
+
     func testExcludedAssetRevisionDoesNotAdvanceAndHideEditsWhenRulesBroaden() {
         let (tracker, _) = tracker()
         let originalScope = descriptor(tracker)

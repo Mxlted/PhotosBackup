@@ -21,7 +21,7 @@ enum BackupScopeReader {
         var result = Result()
         guard scope.canRead else { result.unavailableCount = 1; return result }
         var changedIdentifiers: Set<String>?
-        if #available(iOS 16, *) {
+        if #available(iOS 16, *), !scope.isLimited, !previewOnly {
             let library = PHPhotoLibrary.shared()
             result.nextToken = try? NSKeyedArchiver.archivedData(withRootObject: library.currentChangeToken,
                                                                requiringSecureCoding: true)
@@ -79,21 +79,25 @@ enum BackupScopeReader {
                 autoreleasepool { append(asset) }
             }
         }
+        // A token with no changes doesn't require walking selected albums.
+        if changedIdentifiers?.isEmpty == true { return result }
+        let options = MediaLibrary.fetchOptions(allBurstFrames: scope.rules.includeAllBurstFrames,
+            newestFirst: changedIdentifiers == nil && scope.selectedAlbumIDs.contains(PhotoAlbum.allPhotosID))
         if scope.selectedAlbumIDs.contains(PhotoAlbum.allPhotosID) {
             if let changedIdentifiers {
                 // Bound fetch arguments for a large persistent-change batch.
                 let identifiers = Array(changedIdentifiers.subtracting(result.deleted))
                 for offset in stride(from: 0, to: identifiers.count, by: 256) {
                     if Task.isCancelled { result.cancelled = true; break }
-                    enumerate(PHAsset.fetchAssets(withLocalIdentifiers: Array(identifiers[offset..<min(offset + 256, identifiers.count)]), options: nil))
+                    enumerate(PHAsset.fetchAssets(withLocalIdentifiers: Array(identifiers[offset..<min(offset + 256, identifiers.count)]), options: options))
                 }
-            } else { enumerate(PHAsset.fetchAssets(with: PhotoAlbumStore.allPhotosOptions())) }
+            } else { enumerate(PHAsset.fetchAssets(with: options)) }
         } else {
             let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: scope.selectedAlbumIDs, options: nil)
             if result.fullScan { result.unavailableCount += max(0, scope.selectedAlbumIDs.count - collections.count) }
             collections.enumerateObjects { collection, _, stop in
                 if Task.isCancelled { result.cancelled = true; stop.pointee = true; return }
-                enumerate(PHAsset.fetchAssets(in: collection, options: nil))
+                enumerate(PHAsset.fetchAssets(in: collection, options: options))
             }
         }
         return result

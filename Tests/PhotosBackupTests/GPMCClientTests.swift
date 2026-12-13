@@ -563,6 +563,63 @@ final class GPMCClientTests: XCTestCase {
     }
 
     @MainActor
+    func testDeliveryAndUserPauseCommitOnlyRealResultsEvenIfStagingIsGone() async throws {
+        for paused in [false, true] {
+            StubProtocol.handler = Self.photosHandler()
+            let transport = RecordingFileUploadTransport()
+            let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session(), fileUploadTransport: transport)
+            let file = try scratchFile()
+            let missing = file.appendingPathExtension("unavailable")
+            let url = URL(string: "https://example.com/upload")!
+            func row(_ name: String, _ path: URL, receipt: Data? = nil) -> PersistedUploadItem {
+                let prepared = PreparedUpload(uploadURL: url, hash: Data(repeating: 1, count: 20),
+                    filename: name, modified: Date(), byteCount: 4096, receipt: receipt)
+                let checkpoint = UploadCheckpoint(filePath: path.path, filename: name, modified: prepared.modified,
+                    byteCount: 4096, temporary: false, prepared: prepared, continuesAfterProcessExit: true)
+                return PersistedUploadItem(id: UUID(), source: .file(path.path + name), name: name, byteCount: 4096,
+                    attempts: 1, failureReason: nil, failureRetryable: false, checkpoint: checkpoint)
+            }
+            let inFlight = row("unconfirmed.jpg", file)
+            let stored = row("stored.jpg", missing)
+            let checkpointed = row("checkpointed.jpg", missing, receipt: transport.receipt)
+            let persistence = MemoryUploadQueuePersistence(snapshot: .init(version: UploadQueueSnapshot.version,
+                accountIdentifier: "test", items: [inFlight, stored, checkpointed], completedSourceKeys: [], isUserPaused: paused))
+            let queue = UploadQueue(worker: PhotosUploader(exporter: MediaExporter()) { client }.worker(),
+                maxConcurrent: 1, persistence: persistence, storedResult: { id in
+                    guard id == stored.id else { return nil }
+                    return .init(url: url, statusCode: 200, headers: [:], body: transport.receipt, errorCode: nil, errorDescription: nil)
+                })
+            if !paused { queue.noteBackgroundTransferCompletionsPending() }
+            queue.setNetworkAccess(allowed: false)
+            queue.activateAccount("test")
+            XCTAssertEqual(queue.runningCount, 0)
+            queue.setNetworkAccess(allowed: true)
+            await queue.waitUntilBackgroundTransfersHandled()
+            XCTAssertEqual(queue.items.map(\.state), [.queued, .done, .done])
+            XCTAssertEqual(queue.isUserPaused, paused)
+            XCTAssertEqual(persistence.snapshot?.items.map(\.id), [inFlight.id])
+            XCTAssertEqual(StubProtocol.seen.filter { $0.stubPath.hasSuffix("/16538846908252377752") }.count, 2)
+            XCTAssertTrue(transport.requests.isEmpty)
+            XCTAssertFalse(StubProtocol.seen.contains { $0.httpMethod == "PUT" })
+        }
+    }
+
+    func testStoredTransferUsesTheSameStatusAndReceiptValidationAsLivePUT() async throws {
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let url = URL(string: "https://example.com/upload")!
+        let prepared = PreparedUpload(uploadURL: url, hash: Data(repeating: 1, count: 20),
+            filename: "photo.jpg", modified: Date(), byteCount: 42, receipt: nil)
+        for (status, kind) in [(503, GPMCError.Kind.server(503)), (200, .invalidUploadReceipt)] {
+            let result = BackgroundFileUploadTransport.StoredResult(url: url, statusCode: status, headers: [:],
+                body: Data(), errorCode: nil, errorDescription: nil)
+            await XCTAssertThrowsGPMC(kind: kind) {
+                _ = try await client.completedTransfer(prepared, result: result.fileUploadResult())
+            }
+        }
+        XCTAssertTrue(StubProtocol.seen.isEmpty)
+    }
+
+    @MainActor
     func testTemporaryCommitFailureReusesReceiptWithoutTransferringAgain() async throws {
         let commits = Counter()
         let handler = Self.photosHandler()

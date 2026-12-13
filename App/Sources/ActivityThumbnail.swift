@@ -19,7 +19,7 @@ private final class ActivityThumbnailLoader: ObservableObject {
         cancel()
         image = nil
         guard let identifier, MediaLibrary.isReadable else { return }
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return }
+        guard let asset = MediaLibrary.asset(identifier) else { return }
         let cacheKey = "\(identifier):\(asset.modificationDate?.timeIntervalSince1970 ?? 0)" as NSString
         if let cached = Self.cache.object(forKey: cacheKey) { image = cached; return }
         let options = PHImageRequestOptions()

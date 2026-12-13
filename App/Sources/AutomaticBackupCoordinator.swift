@@ -272,7 +272,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
             for source in sources {
                 guard !Task.isCancelled else { return ([], false) }
                 if case .asset(let id) = source {
-                    if let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject {
+                    if let asset = MediaLibrary.asset(id) {
                         planned += MediaComponentPlan.requiredSources(for: asset,
                             includeLivePhotoMotion: scope.includeLivePhotoMotion, includeOriginals: scope.includeOriginals)
                     } else { planned.append(source); readable = false }
@@ -296,14 +296,14 @@ final class AutomaticBackupCoordinator: ObservableObject {
     private func followUps(after source: MediaSource) -> [MediaSource] {
         // A motion or edit-base row is itself a follow-up and has none of its
         // own. Checked before the fetch, which is the expensive part.
-        guard let identifier = source.assetIdentifier,
-              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else { return [] }
         switch source {
-        case .asset:
+        case .asset(let identifier):
+            guard let asset = MediaLibrary.asset(identifier) else { return [] }
             return MediaComponentPlan.requiredSources(for: asset,
                 includeLivePhotoMotion: preferences.backUpLivePhotoMotion, includeOriginals: preferences.backUpOriginals)
                 .filter { $0 != source && { if case .originalMotion = $0 { return false }; return true }($0) }
-        case .original where preferences.backUpOriginals && preferences.backUpLivePhotoMotion && asset.mediaSubtypes.contains(.photoLive):
+        case .original(let identifier) where preferences.backUpOriginals && preferences.backUpLivePhotoMotion:
+            guard MediaLibrary.asset(identifier)?.mediaSubtypes.contains(.photoLive) == true else { return [] }
             return [.originalMotion(localIdentifier: identifier)]
         default: return []
         }
@@ -477,8 +477,8 @@ final class AutomaticBackupCoordinator: ObservableObject {
             guard let self else { return }
             let completedBefore = self.queue.completedSourceCount
             let run = AutomaticBackupRunHistory.started(.foreground, context: self.executionContext())
-            if let result = await self.discoverSelection(full: true) {
-                await self.performForegroundBackup(result.scan.sources)
+            if await self.discoverSelection(full: true) != nil {
+                await self.waitForForegroundUploads()
             } else { self.ranForegroundBackup = false }
             if self.foregroundRunID == runID {
                 self.foregroundOperation = nil
@@ -512,54 +512,35 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// Overlapping windows release only their own token; any incomplete scan keeps
     /// this logical session incomplete until a later complete discovery succeeds.
     private func discoverSelection(full: Bool, reverify: Bool = false, limit: Int? = nil)
-        async -> (scan: PhotoLibraryChangeTracker.Scan, outcome: UploadQueue.EnqueueOutcome, released: Int)? {
+        async -> (hasMatches: Bool, outcome: UploadQueue.EnqueueOutcome, released: Int)? {
         let owner = queue.beginDiscovery()
         var complete = false
         defer { queue.endDiscovery(owner, complete: complete); refreshHealth() }
         let scope = selectedScope
         await admission.refresh()
-        await albums.refresh()
-        guard albums.canRead, !Task.isCancelled, queue.ownsDiscovery(owner), scope == selectedScope else { return nil }
-        let scan: PhotoLibraryChangeTracker.Scan
-        if full {
-            scan = await libraryChanges.scanAll(albums: albums, selectedAlbumIDs: preferences.selectedAlbumIDs,
-                accountIdentifier: account.status.email, rules: preferences.selectionRules,
-                includeLivePhotoMotion: preferences.backUpLivePhotoMotion, includeOriginals: preferences.backUpOriginals)
-        } else {
-            scan = await libraryChanges.scan(albums: albums, selectedAlbumIDs: preferences.selectedAlbumIDs,
-                accountIdentifier: account.status.email, rules: preferences.selectionRules,
-                includeLivePhotoMotion: preferences.backUpLivePhotoMotion, includeOriginals: preferences.backUpOriginals)
-        }
+        // The scope already includes current authorization and album IDs.
+        // Loading every album and its size is useful for the foreground UI
+        // but wastes a short background window, even with an empty delta.
+        if full { await albums.refresh() }
+        guard scope.canRead, !Task.isCancelled, queue.ownsDiscovery(owner), scope == selectedScope else { return nil }
+        let scan = await libraryChanges.scan(scope: scope, forceFullScan: full)
         guard !Task.isCancelled, queue.ownsDiscovery(owner), scope == selectedScope, scan.scope == scope else { return nil }
-        let released = queue.retryRetryableFailures()
         queue.invalidateChangedSources(scan.editedSources)
-        if reverify { _ = queue.reverify(scan.sources, limit: limit) }
-        let outcome = queue.enqueueReportingLimit(scan.sources, skippingExisting: true, limit: limit)
+        let released = queue.retryRetryableFailures()
+        let outcome = reverify
+            ? queue.reverify(scan.sources, limit: limit).outcome
+            : queue.enqueueReportingLimit(scan.sources, skippingExisting: true, limit: limit)
         if queue.persistenceWarning == nil {
             let committed = libraryChanges.commit(scan, advanceToken: !outcome.reachedLimit)
             complete = committed && !outcome.reachedLimit && scan.coverage != nil
                 && scan.coverage?.unavailableMetadataCount == 0
         }
-        return (scan, outcome, released)
+        return (!scan.sources.isEmpty, outcome, released)
     }
 
-    /// Hand the selection to the queue and wait while it drains.
-    ///
-    /// `manual` runs are the user asking right now, so they are not gated on
-    /// `shouldSchedule`. That gate includes "Automatic Backup is turned off" —
-    /// which Stop Backup sets — so honouring it here meant a manual run enqueued
-    /// one page and then found the loop condition already false, leaving the
-    /// rest of the album unqueued until the user tapped again.
-    private func performForegroundBackup(_ sources: [MediaSource], manual: Bool = false) async {
-        // Same reasoning as the background window: earlier transport failures
-        // are invisible to the scan and nothing else releases them.
-        queue.retryRetryableFailures()
-        guard isForeground, !Task.isCancelled, account.status.isUsable,
-              manual || shouldSchedule, !isPausedForAnyReason else { return }
-        queue.enqueue(sources, skippingExisting: true)
-        // The scan already enqueued these sources. Even if dedup accepts no
-        // additional rows, the run must wait for the existing work to settle.
-        // iCloud-only rows do not hold a foreground run open indefinitely.
+    /// Discovery has already durably enqueued the entire selection. Do not
+    /// retain it for the duration of the upload or re-enqueue after a Stop.
+    private func waitForForegroundUploads(manual: Bool = false) async {
         while queue.hasWorkableItems {
             if Task.isCancelled || !isForeground || !account.status.isUsable
                 || !(manual || shouldSchedule)
@@ -591,7 +572,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard let result = await discoverSelection(full: true) else { return noteManual(.manual, .noLibraryAccess) }
         let total = result.outcome.accepted.count + result.released
         guard total > 0 else { return noteManual(.manual, .nothingToDo) }
-        startForegroundRun(result.scan.sources, source: .manual)
+        startForegroundRun(source: .manual)
         return .started(count: total)
     }
 
@@ -600,11 +581,10 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// cloud without re-uploading it.
     func reverifySelectedAlbums() async -> ManualRunOutcome {
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.recheck, .noAlbumsSelected) }
-        // Count is the current queue after reverify; individual components are explicit.
         guard let result = await discoverSelection(full: true, reverify: true) else { return noteManual(.recheck, .noLibraryAccess) }
-        let total = queue.activeCount
+        let total = result.outcome.accepted.count + result.released
         guard total > 0 else { return noteManual(.recheck, .nothingToDo) }
-        startForegroundRun(result.scan.sources, source: .recheck)
+        startForegroundRun(source: .recheck)
         return .rechecking(count: total)
     }
 
@@ -627,7 +607,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
 
     /// Take over the foreground loop for a manually started run, so the queue
     /// keeps draining without the user tapping again.
-    private func startForegroundRun(_ sources: [MediaSource], source: AutomaticBackupRunSource) {
+    private func startForegroundRun(source: AutomaticBackupRunSource) {
         cancelForegroundScan()
         ranForegroundBackup = true
         let runID = UUID()
@@ -636,7 +616,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         let run = AutomaticBackupRunHistory.started(source, context: executionContext())
         foregroundOperation = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performForegroundBackup(sources, manual: true)
+            await self.waitForForegroundUploads(manual: true)
             if self.foregroundRunID == runID {
                 self.foregroundOperation = nil
                 self.foregroundRunID = nil
@@ -781,7 +761,6 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard let discovery = await discoverSelection(full: false, limit: Self.backgroundBatchLimit) else {
             return finish(.init(success: false, summary: "The scope could not be scanned; unfinished work remains queued"))
         }
-        let scan = discovery.scan
         let outcome = discovery.outcome
         let released = discovery.released
         if let report = interruption() { return finish(report) }
@@ -812,9 +791,9 @@ final class AutomaticBackupCoordinator: ObservableObject {
         if outcome.reachedLimit { parts.append("more to scan next window") }
         // Say why zero, rather than leaving the reader to guess.
         if outcome.accepted.isEmpty, uploaded == 0, queue.failedCount == 0 {
-            parts.append(scan.sources.isEmpty
-                ? "no library changes since the last scan"
-                : "everything in the selection is already backed up")
+            parts.append(discovery.hasMatches
+                ? "matching items are already tracked in Activity or backup history"
+                : "no new matching items")
         }
         if !waitsForUploads, !queue.isIdle { parts.append("uploads continue in the app") }
 
@@ -922,9 +901,10 @@ final class AutomaticBackupCoordinator: ObservableObject {
         let appActive = UIApplication.shared.applicationState == .active
         if !appActive, !continuesInBackground, !execution.hasPreparationWindow {
             AppSessionTracker.note(.backgroundWork)
-            // Pause before installing the transfer-only owner and restoring
-            // the queue, so nothing starts before the real policy is applied.
-            queue.setNetworkAccess(allowed: false, pauseReason: "Restoring background transfers")
+            // Install the receipt filter before applying policy. A fabricated
+            // network loss here would cancel unrelated PUTs that iOS still owns.
+            queue.noteBackgroundTransferCompletionsPending()
+            applyNetworkPolicy()
         }
         let executionID = execution.begin(.transferDelivery, foreground: appActive)
         defer {

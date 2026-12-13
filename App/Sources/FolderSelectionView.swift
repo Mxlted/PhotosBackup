@@ -10,8 +10,7 @@ struct FolderSelectionView: View {
     @State private var searchText = ""
 
     private func refreshBackedUpCounts() {
-        albums.refreshBackedUpCounts(for: preferences.selectedAlbumIDs,
-                                     isBackedUp: queue.backedUpAssetLookup())
+        albums.refreshBackedUpCounts(for: preferences.selectedAlbumIDs, queue: queue)
     }
 
     private var filteredAlbums: [PhotoAlbum] {
@@ -36,7 +35,7 @@ struct FolderSelectionView: View {
                     permissionState
                 } else if !albums.canRead {
                     deniedState
-                } else if albums.isLoading {
+                } else if albums.isLoading && albums.albums.isEmpty {
                     ProgressView("Loading your albums…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if albums.albums.isEmpty {
@@ -53,12 +52,12 @@ struct FolderSelectionView: View {
                 refreshBackedUpCounts()
             }
             .onChange(of: preferences.selectedAlbumIDs) { _ in refreshBackedUpCounts() }
-            .onChange(of: albums.albums) { _ in refreshBackedUpCounts() }
+            .onChange(of: albums.refreshRevision) { _ in refreshBackedUpCounts() }
             // The completion ledger, not the rows: `items` changes on every
             // progress tick, and each of those kicked off a fresh enumeration of
             // every asset in every selected album. Only a finished upload can
             // move a "N of M backed up" count.
-            .onChange(of: queue.completedSourceKeys) { _ in refreshBackedUpCounts() }
+            .onChange(of: queue.albumProgressRevision) { _ in refreshBackedUpCounts() }
         }
         .navigationViewStyle(.stack)
     }
@@ -70,7 +69,7 @@ struct FolderSelectionView: View {
                 if albums.isLimited { limitedAccessBanner }
                 backupPreferencesLink
 
-                VStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     SectionHeading(title: "Albums to back up", subtitle: "Select All Photos for your library, or choose individual albums.")
                     if filteredAlbums.isEmpty {
                         VStack(spacing: 8) {

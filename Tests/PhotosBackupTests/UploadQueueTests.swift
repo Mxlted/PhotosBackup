@@ -431,6 +431,14 @@ final class UploadQueueTests: XCTestCase {
 
         XCTAssertEqual(queue.items.first?.state, .uploading(fraction: 0.25))
         XCTAssertEqual(queue.items.first?.checkpoint, checkpoint)
+        // Delivering another task's receipt must not wait for the rest of
+        // this transfer or consume the whole relaunch window.
+        queue.resumeBackgroundTransferCompletions()
+        let drained = expectation(description: "no outstanding receipts")
+        let drain = Task { await queue.waitUntilBackgroundTransfersHandled(); drained.fulfill() }
+        await fulfillment(of: [drained], timeout: 2)
+        drain.cancel()
+        XCTAssertEqual(queue.items.first?.state, .uploading(fraction: 0.25))
         queue.cancelAll()
         await settle(queue) { queue.items.isEmpty }
     }
@@ -1091,6 +1099,25 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(queue.completedSourceCount, 3)
     }
 
+    func testDashboardCountTracksRestoreCompanionsRechecksAndAccountSwitches() {
+        let keys = ["asset:one", "motion:one", "editbase:one", "original:one", "originalmotion:one",
+                    "asset:two", "file:/path", "import:uuid"]
+        let store = MemoryUploadQueuePersistence(snapshot: .init(version: UploadQueueSnapshot.version,
+            accountIdentifier: "a", items: [], completedSourceKeys: keys))
+        let queue = UploadQueue(worker: WorkerScript([]).worker(), persistence: store)
+        queue.setNetworkAccess(allowed: false)
+        queue.activateAccount("a")
+        XCTAssertEqual(queue.completedSourceCount, 4)
+        queue.invalidateChangedSources([.asset(localIdentifier: "one")])
+        XCTAssertEqual(queue.completedSourceCount, 3)
+        let result = queue.reverify([.asset(localIdentifier: "two"), .asset(localIdentifier: "two")], limit: 1)
+        XCTAssertFalse(result.outcome.reachedLimit)
+        XCTAssertEqual(result.outcome.accepted, queue.items.map(\.id))
+        XCTAssertEqual(queue.completedSourceCount, 2)
+        queue.activateAccount("other")
+        XCTAssertEqual(queue.completedSourceCount, 0)
+    }
+
     /// Losing an allowed transport has to stop a background PUT too: iOS keeps
     /// the `allowsCellularAccess` the request was created with.
     func testLosingTheAllowedTransportCancelsABackgroundTransferForRequeue() async {
@@ -1246,6 +1273,34 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(queue.items.first?.state, .queued)
         XCTAssertNil(queue.items.first?.checkpoint)
         XCTAssertTrue(queue.completedSourceKeys.isEmpty)
+    }
+
+    func testEditDuringExportReleasesLateStagedFileWithoutAffectingReplacement() async {
+        let source = MediaSource.asset(localIdentifier: "changing")
+        let started = expectation(description: "export started")
+        let cleaned = expectation(description: "late export was discarded")
+        let checkpoint = UploadCheckpoint(filePath: "/tmp/old.jpg", filename: "old.jpg",
+                                          modified: Date(), byteCount: 1, temporary: true)
+        let worker: UploadWorker = { _, _, _, _, emit in
+            started.fulfill()
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            await emit(.checkpoint(checkpoint))
+            try Task.checkCancellation()
+            return .uploaded(mediaKey: "OLD")
+        }
+        let queue = UploadQueue(worker: worker, checkpointCleaner: { _, saved in
+            XCTAssertEqual(saved, checkpoint)
+            cleaned.fulfill()
+        })
+        queue.enqueue([source])
+        await fulfillment(of: [started], timeout: 2)
+        queue.invalidateChangedSources([source])
+        queue.setNetworkAccess(allowed: false)
+        queue.enqueue([source])
+        await fulfillment(of: [cleaned], timeout: 2)
+        XCTAssertEqual(queue.items.count, 1)
+        XCTAssertNil(queue.items.first?.checkpoint)
+        XCTAssertEqual(queue.items.first?.state, .queued)
     }
 
     func testRevisionInvalidationPreservesUserCancellation() {

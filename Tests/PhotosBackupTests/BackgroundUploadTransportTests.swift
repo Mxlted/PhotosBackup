@@ -35,7 +35,7 @@ final class BackgroundUploadTransportTests: XCTestCase {
                                               fromFile: directory.appendingPathComponent("missing-body"),
                                               transferID: id, progress: { _, _ in })
         XCTAssertEqual(result.data, receipt)
-        XCTAssertEqual((result.response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(result.response.statusCode, 200)
         XCTAssertEqual(session.creationCount, 0, "a durable receipt needs no URLSession task")
         await restored.forget(transferID: id)
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
@@ -76,6 +76,96 @@ final class BackgroundUploadTransportTests: XCTestCase {
             }
         }
         XCTAssertEqual(session.creationCount, 1)
+    }
+
+    private func reattach(in location: URL? = nil) async throws -> (BackgroundFileUploadTransport, BackgroundSessionStub, BackgroundTaskStub, Task<FileUploadResult, Error>) {
+        let enumerating = expectation(description: "looking for the iOS upload task")
+        let session = BackgroundSessionStub(enumerating: enumerating)
+        let directory = try location ?? directory()
+        let transport = transport(directory: directory, session: session)
+        let task = BackgroundTaskStub(id: UUID())
+        let pending = Task {
+            try await transport.upload(URLRequest(url: BackgroundTaskStub.url),
+                                       fromFile: directory.appendingPathComponent("body"),
+                                       transferID: task.id, progress: { _, _ in })
+        }
+        await fulfillment(of: [enumerating], timeout: 2)
+        session.finishEnumeration(with: [task])
+        await session.drainDelegateQueue()
+        return (transport, session, task, pending)
+    }
+
+    func testWatchdogReconcilesProgressDuringSuspensionAndRacingDelegateUpdates() async throws {
+        let (transport, session, task, pending) = try await reattach()
+        let later = Date().addingTimeInterval(901)
+        task.sent = 100
+        transport.failStalledTransfers(now: later)
+        session.finishEnumeration(with: [task])
+        await session.drainDelegateQueue()
+        XCTAssertFalse(task.cancelled)
+        transport.failStalledTransfers(now: later.addingTimeInterval(901))
+        // The callback is newer than the task snapshot.
+        transport.urlSession(.shared, task: task, didSendBodyData: 50, totalBytesSent: 150, totalBytesExpectedToSend: 200)
+        session.finishEnumeration(with: [task])
+        await session.drainDelegateQueue()
+        XCTAssertFalse(task.cancelled)
+        deliver(Data([8]), id: task.id, to: transport)
+        let result = try await pending.value
+        XCTAssertEqual(result.data, Data([8]))
+        XCTAssertEqual(session.uploadCount, 0)
+    }
+
+    func testWatchdogCannotCancelACompletedTransferWhenEnumerationFinishesLate() async throws {
+        let (transport, session, task, pending) = try await reattach()
+        transport.failStalledTransfers(now: Date().addingTimeInterval(901))
+        deliver(Data([5]), id: task.id, to: transport)
+        session.finishEnumeration(with: [task])
+        await session.drainDelegateQueue()
+        let result = try await pending.value
+        XCTAssertEqual(result.data, Data([5]))
+        XCTAssertFalse(task.cancelled)
+        XCTAssertEqual(transport.loadResult(for: task.id)?.body, result.data)
+    }
+
+    func testWatchdogRecoversPersistedResultEvenWhenTheTaskIsGone() async throws {
+        let location = try directory()
+        let (active, session, task, pending) = try await reattach(in: location)
+        active.failStalledTransfers(now: Date().addingTimeInterval(901))
+        // Completion was delivered to a different session delegate. The only
+        // evidence of success this waiter can see is the persisted response.
+        let previous = transport(directory: location, session: BackgroundSessionStub())
+        deliver(Data([6, 7]), id: task.id, to: previous)
+        session.finishEnumeration(with: [])
+        await session.drainDelegateQueue()
+        let result = try await pending.value
+        XCTAssertEqual(result.data, Data([6, 7]))
+        XCTAssertEqual(session.uploadCount, 0)
+        XCTAssertFalse(task.cancelled)
+    }
+
+    func testWatchdogResumesSuspendedTaskButBoundsGraceAndDiscardsLateCancellation() async throws {
+        let (transport, session, task, pending) = try await reattach()
+        task.reportedState = .suspended
+        let later = Date().addingTimeInterval(901)
+        transport.failStalledTransfers(now: later)
+        session.finishEnumeration(with: [task])
+        await session.drainDelegateQueue()
+        XCTAssertEqual(task.resumes, 1)
+        XCTAssertFalse(task.cancelled)
+        transport.failStalledTransfers(now: later.addingTimeInterval(901))
+        session.finishEnumeration(with: [task])
+        await session.drainDelegateQueue()
+        XCTAssertTrue(task.cancelled)
+        if !task.cancelled { pending.cancel() }
+        do {
+            _ = try await pending.value
+            XCTFail("stalled upload should time out")
+        } catch let error as GPMCError {
+            XCTAssertEqual(error.kind, .transport)
+            XCTAssertTrue(error.isRetryable)
+        }
+        transport.urlSession(.shared, task: task, didCompleteWithError: URLError(.cancelled))
+        XCTAssertNil(transport.loadResult(for: task.id), "a late callback must not poison a retry")
     }
 
     func testCancellationDuringTaskEnumerationDoesNotStartAPUT() async throws {
@@ -186,14 +276,21 @@ private final class BackgroundSessionStub: BackgroundUploadSession, @unchecked S
 
 private final class BackgroundTaskStub: URLSessionUploadTask, @unchecked Sendable {
     static let url = URL(string: "https://example.com/upload")!
-    private let id: UUID
+    let id: UUID
+    var sent: Int64 = 0
+    var reportedState: URLSessionTask.State = .running
+    var resumes = 0
+    var cancelled = false
+    override var countOfBytesSent: Int64 { sent }
+    override var countOfBytesExpectedToSend: Int64 { 200 }
+    override var state: URLSessionTask.State { reportedState }
     init(id: UUID) { self.id = id; super.init() }
     override var taskDescription: String? { get { id.uuidString } set {} }
     override var response: URLResponse? {
         HTTPURLResponse(url: Self.url, statusCode: 200, httpVersion: nil, headerFields: nil)
     }
-    override func resume() {}
-    override func cancel() {}
+    override func resume() { resumes += 1 }
+    override func cancel() { cancelled = true }
 }
 
 private actor DrainGate {

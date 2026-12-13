@@ -117,13 +117,18 @@ struct PhotoAlbum: Identifiable, Equatable {
 @MainActor
 final class PhotoAlbumStore: ObservableObject {
     @Published private(set) var albums: [PhotoAlbum] = []
+    // An album can swap members without changing its title or total.
+    private(set) var refreshRevision: UInt64 = 0
     @Published private(set) var authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published private(set) var isLoading = false
     /// Backed-up item counts per album id, filled in lazily off the main actor.
     @Published private(set) var backedUpCounts: [String: Int] = [:]
 
+    private var includeAllBurstFrames: Bool
     private var refreshTask: Task<Void, Never>?
     private var countsTask: Task<Void, Never>?
+    private var countingAlbums: Set<String> = []
+    private var countingAccount: String?
     private var lastCountsRefreshStartedAt = Date.distantPast
     /// Shortest gap between two backed-up recounts. One recount enumerates every
     /// asset in every selected album — the whole library when "All Photos" is
@@ -131,6 +136,17 @@ final class PhotoAlbumStore: ObservableObject {
     /// uploaded photo. Without a floor a long backup keeps a full-library
     /// PhotoKit scan running end to end, competing with the uploads themselves.
     private static let countsRefreshInterval: TimeInterval = 2
+
+    init(includeAllBurstFrames: Bool = false) {
+        self.includeAllBurstFrames = includeAllBurstFrames
+    }
+
+    func setIncludeAllBurstFrames(_ include: Bool) {
+        guard include != includeAllBurstFrames else { return }
+        includeAllBurstFrames = include
+        resetCounts()
+        refreshInBackground()
+    }
 
     var canRead: Bool { authorization == .authorized || authorization == .limited }
     /// True when the user granted access to a hand-picked subset. Every fetch is
@@ -151,17 +167,30 @@ final class PhotoAlbumStore: ObservableObject {
             return
         }
         authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard canRead else { albums = []; backedUpCounts = [:]; return }
+        guard canRead else {
+            resetCounts()
+            albums = []
+            return
+        }
         isLoading = true
         let task = Task { @MainActor [weak self] in
-            let loaded = await Task.detached(priority: .userInitiated) { Self.loadAlbums() }.value
             guard let self else { return }
-            self.albums = loaded
-            self.isLoading = false
+            defer { self.isLoading = false; self.refreshTask = nil }
+            while true {
+                let allFrames = self.includeAllBurstFrames
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    Self.loadAlbums(allBurstFrames: allFrames)
+                }.value
+                // A save can race an older refresh. Its totals must never be
+                // published with the new preference.
+                guard allFrames == self.includeAllBurstFrames else { continue }
+                self.refreshRevision &+= 1
+                self.albums = loaded
+                return
+            }
         }
         refreshTask = task
         await task.value
-        refreshTask = nil
     }
 
     /// Fire-and-forget variant for `onAppear`, which cannot await.
@@ -170,12 +199,13 @@ final class PhotoAlbumStore: ObservableObject {
         Task { await refresh() }
     }
 
-    private nonisolated static func loadAlbums() -> [PhotoAlbum] {
+    private nonisolated static func loadAlbums(allBurstFrames: Bool) -> [PhotoAlbum] {
+        let options = MediaLibrary.fetchOptions(allBurstFrames: allBurstFrames)
         var result: [PhotoAlbum] = []
         var seen = Set<String>()
         func append(_ collection: PHAssetCollection) {
             guard seen.insert(collection.localIdentifier).inserted else { return }
-            let fetch = PHAsset.fetchAssets(in: collection, options: nil)
+            let fetch = PHAsset.fetchAssets(in: collection, options: options)
             guard fetch.count > 0 else { return }
             result.append(PhotoAlbum(
                 id: collection.localIdentifier,
@@ -198,7 +228,7 @@ final class PhotoAlbumStore: ObservableObject {
         }
 
         // A synthetic album for the entire library, always pinned to the top.
-        let allCount = PHAsset.fetchAssets(with: allPhotosOptions()).count
+        let allCount = PHAsset.fetchAssets(with: options).count
         if allCount > 0 {
             ordered.insert(PhotoAlbum(
                 id: PhotoAlbum.allPhotosID,
@@ -211,127 +241,68 @@ final class PhotoAlbumStore: ObservableObject {
         return ordered
     }
 
-    /// Asset identifiers per album, enumerated off the main actor.
-    func assetIdentifiers(for albumIDs: Set<String>) async -> [String: [String]] {
-        let targets = albums.filter { albumIDs.contains($0.id) }
-            .map { ($0.id, $0.collection) }
-        guard !targets.isEmpty else { return [:] }
-        return await Task.detached(priority: .userInitiated) {
-            var result: [String: [String]] = [:]
-            for (id, collection) in targets {
-                let assets = collection.map { PHAsset.fetchAssets(in: $0, options: nil) }
-                    ?? PHAsset.fetchAssets(with: Self.allPhotosOptions())
-                var identifiers: [String] = []
-                identifiers.reserveCapacity(assets.count)
-                assets.enumerateObjects { asset, _, _ in identifiers.append(asset.localIdentifier) }
-                result[id] = identifiers
-            }
-            return result
-        }.value
-    }
-
-    func sources(for albumIDs: Set<String>) async -> [MediaSource] {
-        // Albums overlap (and "All Photos" contains all of them), so dedup by
-        // asset identifier — otherwise one asset becomes several queue sources.
-        let byAlbum = await assetIdentifiers(for: albumIDs)
-        var seen = Set<String>()
-        var sources: [MediaSource] = []
-        for album in albums where albumIDs.contains(album.id) {
-            for identifier in byAlbum[album.id] ?? [] where seen.insert(identifier).inserted {
-                sources.append(.asset(localIdentifier: identifier))
-            }
-        }
-        return sources
-    }
-
-    /// Synchronous variant, retained for the background-window scan where the
-    /// work already runs outside a frame deadline.
-    func sourcesSynchronously(for albumIDs: Set<String>) -> [MediaSource] {
-        var seen = Set<String>()
-        var sources: [MediaSource] = []
-        for album in albums where albumIDs.contains(album.id) {
-            let assets: PHFetchResult<PHAsset>
-            if let collection = album.collection {
-                assets = PHAsset.fetchAssets(in: collection, options: nil)
-            } else {
-                assets = PHAsset.fetchAssets(with: Self.allPhotosOptions())
-            }
-            assets.enumerateObjects { asset, _, _ in
-                guard seen.insert(asset.localIdentifier).inserted else { return }
-                sources.append(.asset(localIdentifier: asset.localIdentifier))
-            }
-        }
-        return sources
-    }
-
-    /// Recompute "N of M backed up" for the selected albums. `isBackedUp` is
-    /// resolved against the queue's durable completion ledger.
-    func refreshBackedUpCounts(for albumIDs: Set<String>,
-                               isBackedUp: @escaping @Sendable (String) -> Bool) {
+    private func resetCounts() {
         countsTask?.cancel()
-        guard canRead, !albumIDs.isEmpty else { backedUpCounts = [:]; return }
+        countsTask = nil
+        lastCountsRefreshStartedAt = .distantPast
+        backedUpCounts = [:]
+    }
+
+    /// A long recount can outlast many uploads. Let it finish and coalesce
+    /// any changes into one more pass instead of repeatedly starting over.
+    func refreshBackedUpCounts(for albumIDs: Set<String>, queue: UploadQueue) {
+        let account = queue.activeAccountScope
+        guard canRead, !albumIDs.isEmpty else { resetCounts(); return }
+        if countingAlbums != albumIDs || countingAccount != account {
+            resetCounts()
+            countingAlbums = albumIDs
+            countingAccount = account
+        }
+        guard countsTask == nil else { return }
         countsTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            // Leading edge, then at most one pass per interval: the first call
-            // (a tab appearing, a selection change) is not delayed, and a burst
-            // of upload completions collapses into a single recount.
-            let sinceLast = Date().timeIntervalSince(self.lastCountsRefreshStartedAt)
-            if sinceLast < Self.countsRefreshInterval {
-                try? await Task.sleep(nanoseconds: UInt64((Self.countsRefreshInterval - sinceLast) * 1_000_000_000))
-                guard !Task.isCancelled else { return }
-            }
-            self.lastCountsRefreshStartedAt = Date()
-            let byAlbum = await self.assetIdentifiers(for: albumIDs)
-            guard !Task.isCancelled else { return }
-            let counts = await Task.detached(priority: .utility) {
-                byAlbum.mapValues { identifiers in
-                    identifiers.reduce(into: 0) { total, id in
-                        if isBackedUp(id) { total += 1 }
-                    }
+            defer { if !Task.isCancelled { self.countsTask = nil } }
+            while !Task.isCancelled {
+                let elapsed = max(0, Date().timeIntervalSince(self.lastCountsRefreshStartedAt))
+                if elapsed < Self.countsRefreshInterval {
+                    try? await Task.sleep(nanoseconds: UInt64((Self.countsRefreshInterval - elapsed) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
                 }
-            }.value
-            guard !Task.isCancelled else { return }
-            self.backedUpCounts = counts
+                self.lastCountsRefreshStartedAt = Date()
+                let albumsVersion = self.refreshRevision
+                let ledgerVersion = queue.albumProgressRevision
+                let targets = self.albums.filter { albumIDs.contains($0.id) }
+                let allFrames = self.includeAllBurstFrames
+                let lookup = queue.backedUpAssetLookup()
+                let worker = Task.detached(priority: .utility) {
+                    Self.countBackups(in: targets, allBurstFrames: allFrames, isBackedUp: lookup)
+                }
+                let counts = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+                guard !Task.isCancelled, queue.activeAccountScope == account else { return }
+                guard self.refreshRevision == albumsVersion else { continue }
+                self.backedUpCounts = counts
+                if queue.albumProgressRevision == ledgerVersion { return }
+            }
         }
     }
 
-    /// Restrict a PhotoKit persistent-change batch to the selected albums.
-    /// The changed identifier set is normally tiny, while the full-scan method
-    /// above remains the iOS 15 and expired-token fallback.
-    func sources(for albumIDs: Set<String>, matching identifiers: Set<String>) -> [MediaSource] {
-        guard !identifiers.isEmpty else { return [] }
-        if albumIDs.contains(PhotoAlbum.allPhotosID) {
-            let assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(identifiers), options: nil)
-            var result: [MediaSource] = []
-            assets.enumerateObjects { asset, _, _ in
-                guard asset.mediaType == .image || asset.mediaType == .video else { return }
-                result.append(.asset(localIdentifier: asset.localIdentifier))
-            }
-            return result
-        }
-
-        var matched = Set<String>()
-        for album in albums where albumIDs.contains(album.id) {
-            guard let collection = album.collection else { continue }
-            let assets = PHAsset.fetchAssets(in: collection, options: nil)
+    /// Stream counts so overlapping albums don't need full identifier arrays.
+    private nonisolated static func countBackups(in albums: [PhotoAlbum], allBurstFrames: Bool,
+                                                  isBackedUp: @escaping @Sendable (String) -> Bool) -> [String: Int] {
+        let options = MediaLibrary.fetchOptions(allBurstFrames: allBurstFrames)
+        var counts: [String: Int] = [:]
+        for album in albums {
+            if Task.isCancelled { break }
+            let assets = album.collection.map { PHAsset.fetchAssets(in: $0, options: options) }
+                ?? PHAsset.fetchAssets(with: options)
+            var count = 0
             assets.enumerateObjects { asset, _, stop in
-                if identifiers.contains(asset.localIdentifier) { matched.insert(asset.localIdentifier) }
-                if matched.count == identifiers.count { stop.pointee = true }
+                if Task.isCancelled { stop.pointee = true; return }
+                if isBackedUp(asset.localIdentifier) { count += 1 }
             }
+            counts[album.id] = count
         }
-        return matched.map { .asset(localIdentifier: $0) }
-    }
-
-    /// Images and videos across the whole library, newest first, for the
-    /// synthetic "All Photos" album.
-    nonisolated static func allPhotosOptions() -> PHFetchOptions {
-        let options = PHFetchOptions()
-        options.predicate = NSPredicate(
-            format: "mediaType == %d OR mediaType == %d",
-            PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue
-        )
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        return options
+        return counts
     }
 
     nonisolated static func symbol(for collection: PHAssetCollection) -> String {

@@ -3,6 +3,29 @@ import XCTest
 @testable import PhotosBackup
 
 final class BackupSelectionRulesTests: XCTestCase {
+    func testBurstFramesAreOptInAndDoNotResetSavedRulesOrExpandHiddenAccess() throws {
+        let oldSettings = Data(#"{"media":"photos","excludeScreenshots":true,"excludeScreenRecordings":false,"startDate":123,"timeZoneIdentifier":"UTC"}"#.utf8)
+        var rules = try JSONDecoder().decode(BackupSelectionRules.self, from: oldSettings)
+        XCTAssertFalse(rules.includeAllBurstFrames)
+        XCTAssertEqual(rules.startDate, Date(timeIntervalSinceReferenceDate: 123))
+        let standard = MediaLibrary.fetchOptions(allBurstFrames: rules.includeAllBurstFrames)
+        XCTAssertFalse(standard.includeAllBurstAssets)
+        rules.includeAllBurstFrames = true
+        let restored = try JSONDecoder().decode(BackupSelectionRules.self, from: JSONEncoder().encode(rules))
+        XCTAssertEqual(restored, rules)
+        XCTAssertTrue(restored.excludeScreenshots)
+        for newestFirst in [true, false] {
+            let options = MediaLibrary.fetchOptions(allBurstFrames: restored.includeAllBurstFrames, newestFirst: newestFirst)
+            XCTAssertTrue(options.includeAllBurstAssets)
+            XCTAssertFalse(options.includeHiddenAssets)
+            XCTAssertEqual(options.sortDescriptors?.first?.key, newestFirst ? "creationDate" : nil)
+            XCTAssertNotNil(options.predicate)
+        }
+        rules.includeAllBurstFrames = false
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(rules)) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: oldSettings) as? NSDictionary)
+    }
+
     func testDefaultsIncludePhotosVideosAndScreenCapturesWithoutDates() {
         let assets: [BackupAssetMetadata] = [
             .init(identifier: "photo", media: .photo, isScreenshot: true),

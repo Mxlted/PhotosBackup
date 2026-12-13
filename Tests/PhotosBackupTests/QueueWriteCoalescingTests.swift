@@ -11,6 +11,25 @@ final class QueueWriteCoalescingTests: XCTestCase {
         func save(_ snapshot: UploadQueueSnapshot) throws { self.snapshot = snapshot; saves += 1 }
     }
 
+    func testDuplicateFollowUpsDoNotRewriteAFullQueueOrMakeAnExactBatchLookTruncated() {
+        let store = Store()
+        let queue = UploadQueue(worker: WorkerScript([]).worker(), persistence: store)
+        queue.setNetworkAccess(allowed: false)
+        queue.activateAccount("account")
+        let queued = (0..<1_000).map { MediaSource.asset(localIdentifier: "photo-\($0)") }
+        queue.enqueue(queued, skippingExisting: true)
+        let extra = MediaSource.asset(localIdentifier: "new")
+        let batch = queue.enqueueReportingLimit([extra, extra] + queued, skippingExisting: true, limit: 1)
+        XCTAssertEqual(batch.accepted.count, 1)
+        XCTAssertFalse(batch.reachedLimit)
+        let saves = store.saves
+        let repeated = queue.enqueueReportingLimit(queued, skippingExisting: true, limit: 0)
+        XCTAssertFalse(repeated.reachedLimit)
+        XCTAssertEqual(store.saves, saves)
+        XCTAssertEqual(store.snapshot?.items.count, 1_001)
+        XCTAssertTrue(queue.enqueueReportingLimit([.asset(localIdentifier: "newer")], skippingExisting: true, limit: 0).reachedLimit)
+    }
+
     func testOrdinaryProgressIsBatchedButSuspensionAndCheckpointsFlushImmediately() async throws {
         let store = Store()
         let described = expectation(description: "ordinary progress emitted")

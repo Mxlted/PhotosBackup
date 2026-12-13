@@ -46,9 +46,23 @@ last successful matching scan remains historical information. Persisted invalida
 prevents an empty incremental history batch from making an old manifest current.
 The scan timestamp advances only after complete durable handoff. It does not prove
 that the handed-off uploads have finished.
-Album-row counts retain their existing meaning: remembered current appearances
-within that album, without applying rules or requiring optional companions. Use
-Backup Health for the deduplicated, rule-filtered component coverage.
+Album rows count remembered current appearances among the assets PhotoKit
+returns for that album. The burst setting affects which frames PhotoKit returns.
+Media filters, date limits and optional companions do not affect these counts.
+Use Backup Health for deduplicated, rule-filtered component coverage.
+
+The default uses PhotoKit's normal burst selection. Opting into every frame
+changes the scan scope and triggers fresh discovery, including older bursts.
+Existing rules keep the same serialized fields until the setting is enabled.
+A queued frame remains addressable by its own identifier after the option is
+turned off. The app leaves the separate Hidden album setting at its default.
+
+An empty valid PhotoKit change batch skips album enumeration. Limited access
+can change the visible set without a change to an asset. It always gets a
+fresh scan, as do incomplete manifests and expired history. A background
+batch that fills all 250 slots can advance its token when the remaining
+sources are already tracked. A single additional eligible component still
+requires another pass.
 
 Rules default to both photos and videos, with no exclusions or date limits.
 Screenshots and screen recordings use supported PhotoKit subtypes; imported media
@@ -81,6 +95,14 @@ took its queue snapshot. Retry keeps the copy; successful completion, removing t
 row, or stopping its pending upload releases it without touching the provider's file.
 Cancel Import leaves already queued uploads in place. Stop and account changes
 invalidate the import's discovery owner so a late copy cannot enqueue new work.
+
+**Add a folder** collects metadata for one selection. The preview belongs to
+the active account. It holds no durable queue rows or access bookmarks.
+Confirmation opens the directory for the duration of the import. The importer
+coordinates each read with the provider and checks that the resolved file
+still lies inside the chosen folder. A changed or unreadable file can fail
+individually. A storage or queue-save failure stops further copying. Imported
+files enter the same durable queue as individual Files selections.
 
 An unedited PhotoKit asset keeps its remembered backup when only its modification
 date changes: the original resource is immutable. Unknown revisions, edits, reverts,
@@ -164,6 +186,23 @@ dates. Optional original flags extend existing asset records; old records retain
 meaning. Existing completion-ledger recovery overrides, account isolation, preparation
 markers, request retry ownership, and background receipts remain in place. User
 preferences with no saved value use the old selection/export behavior.
+
+During export, the app protects each staging directory from storage cleanup
+before writing the first byte. This covers Photos resources, picker copies and
+Files imports. After a relaunch the saved queue identifies which copies to keep.
+
+An iOS transfer delivery can finish an upload using a checkpointed receipt or
+the saved HTTP result, even if the staged file is gone. Both live and recovered
+responses go through the same status and receipt checks. A prepared URL alone
+cannot start a new file transfer during Pause or a delivery-only wake. The app
+waits for active confirmations within the existing 25-second window and saves
+pending queue updates before returning control to iOS.
+
+After 15 minutes without a progress callback, the app checks the live task's
+sent bytes and any saved result. Progress resets the timeout. A suspended task
+gets a resume attempt and a completed task gets time for its delegate callback.
+Without further progress these grace periods expire. A late cancellation from
+a timed-out task cannot supply the result for its replacement.
 
 Supported deployment remains iOS 15 with Swift 5 language mode. Shortcuts need iOS 16
 and continued processing needs iOS 26. Tests use memory stores, temporary files,

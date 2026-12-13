@@ -19,13 +19,26 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
 
     let continuesAfterProcessExit = true
 
-    private struct StoredResult: Codable {
+    struct StoredResult: Codable, Equatable, Sendable {
         let url: URL?
         let statusCode: Int?
         let headers: [String: String]
         let body: Data
         let errorCode: Int?
         let errorDescription: String?
+
+        func fileUploadResult() throws -> FileUploadResult {
+            if errorCode == NSURLErrorCancelled { throw CancellationError() }
+            if let detail = errorDescription {
+                throw GPMCError(kind: .transport, message: BackgroundFileUploadTransport.describeFailure(detail, code: errorCode))
+            }
+            guard let url, let statusCode,
+                  let response = HTTPURLResponse(url: url, statusCode: statusCode,
+                                                 httpVersion: "HTTP/1.1", headerFields: headers) else {
+                throw GPMCError(message: "Invalid server response.")
+            }
+            return FileUploadResult(data: body, response: response)
+        }
     }
 
     private typealias Waiter = CheckedContinuation<FileUploadResult, Error>
@@ -43,7 +56,16 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
     private var relaunchCompletions: [() -> Void] = []
     /// Last time each live transfer reported bytes on the wire, so a wedged
     /// task can be failed instead of sitting on "Uploading" forever.
-    private var lastProgressAt: [UUID: Date] = [:]
+    private struct TransferProgress: Equatable {
+        let attempt = UUID()
+        var lastActivity = Date()
+        var bytesSent: Int64 = 0
+        var grantedGrace = false
+    }
+    private var tracked: [UUID: TransferProgress] = [:]
+    // A retry reuses the row UUID. The old task's cancellation callback
+    // must never masquerade as the result of its replacement.
+    private var timedOutTasks: Set<Int> = []
     private var watchdog: Timer?
     private var eventsFinished = false
     private var eventsDrainer: (@Sendable () async -> Void)?
@@ -108,7 +130,11 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
                 } else {
                     waiters[transferID, default: []].append(continuation)
                     progressHandlers[transferID] = progress
-                    if starting.insert(transferID).inserted { shouldReconcile = true }
+                    if tracked[transferID] == nil {
+                        tracked[transferID] = TransferProgress()
+                        starting.insert(transferID)
+                        shouldReconcile = true
+                    }
                 }
                 lock.unlock()
 
@@ -117,7 +143,6 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
                 } else if let stored = loadResult(for: transferID) {
                     resolve(transferID, with: stored)
                 } else if shouldReconcile {
-                    noteProgress(for: transferID)
                     startWatchdogIfNeeded()
                     reconcileOrStart(request, file: file, transferID: transferID)
                 }
@@ -136,15 +161,23 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         discardAndCancel(transferID: transferID)
     }
 
-    private func noteProgress(for transferID: UUID) {
+    private func noteProgress(for transferID: UUID, bytesSent: Int64) {
         lock.lock()
-        lastProgressAt[transferID] = Date()
-        lock.unlock()
+        defer { lock.unlock() }
+        guard var progress = tracked[transferID], bytesSent > progress.bytesSent else { return }
+        progress.lastActivity = Date()
+        progress.bytesSent = bytesSent
+        progress.grantedGrace = false
+        tracked[transferID] = progress
     }
 
     private func startWatchdogIfNeeded() {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.watchdog == nil else { return }
+            self.lock.lock()
+            let idle = self.tracked.isEmpty
+            self.lock.unlock()
+            guard !idle else { return }
             let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
                 self?.failStalledTransfers()
             }
@@ -157,7 +190,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let idle = self.lastProgressAt.isEmpty
+            let idle = self.tracked.isEmpty
             self.lock.unlock()
             guard idle else { return }
             self.watchdog?.invalidate()
@@ -165,30 +198,67 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         }
     }
 
-    private func failStalledTransfers() {
-        let cutoff = Date().addingTimeInterval(-Self.stallTimeout)
+    /// Timers and delegate callbacks stop during suspension, while iOS can
+    /// keep sending bytes. Compare a live task snapshot before timing out.
+    func failStalledTransfers(now: Date = Date()) {
+        let cutoff = now.addingTimeInterval(-Self.stallTimeout)
         lock.lock()
-        let stalled = lastProgressAt.filter { $0.value < cutoff }.map(\.key)
-        for id in stalled { lastProgressAt[id] = nil }
+        let candidates = tracked.filter { $0.value.lastActivity < cutoff }
         lock.unlock()
-        for id in stalled {
-            // Retryable on purpose: the queue backs off and tries again, and if
-            // the real cause is a dead network its own policy pause holds it.
+        guard !candidates.isEmpty else { return }
+        session.getAllTasks { [weak self] tasks in
+            guard let self else { return }
+            self.delegateQueue.addOperation {
+                self.reconcileStalls(candidates, tasks: tasks, now: now)
+            }
+        }
+    }
+
+    private func reconcileStalls(_ candidates: [UUID: TransferProgress], tasks: [URLSessionTask], now: Date) {
+        var stalled = 0
+        for (id, snapshot) in candidates {
+            let task = currentTask(for: id, in: tasks)
+            let stored = loadResult(for: id)
+            let sent = task?.countOfBytesSent ?? 0
+            let state = task?.state
+            let taskIdentifier = task?.taskIdentifier
+            lock.lock()
+            // Enumeration can race progress, a receipt, Stop, or a new
+            // attempt for the same row. Only act on the original observation.
+            guard tracked[id] == snapshot else { lock.unlock(); continue }
+            if let stored {
+                lock.unlock()
+                resolve(id, with: stored)
+                continue
+            }
+            let advanced = sent > snapshot.bytesSent
+            if advanced || (!snapshot.grantedGrace && (state == .completed || state == .suspended)) {
+                tracked[id]?.lastActivity = now
+                tracked[id]?.bytesSent = max(sent, snapshot.bytesSent)
+                tracked[id]?.grantedGrace = !advanced
+                let reporter = progressHandlers[id]
+                lock.unlock()
+                if advanced { reporter?(sent, max(sent, task?.countOfBytesExpectedToSend ?? 0)) }
+                if state == .suspended { task?.resume() }
+                continue
+            }
+            if let taskIdentifier { timedOutTasks.insert(taskIdentifier) }
+            lock.unlock()
+            stalled += 1
+            task?.cancel()
             resolve(id, with: StoredResult(
                 url: nil, statusCode: nil, headers: [:], body: Data(),
                 errorCode: URLError.timedOut.rawValue,
                 errorDescription: "the upload stopped making progress"
             ))
-            cancelTask(transferID: id)
         }
-        if !stalled.isEmpty {
+        if stalled > 0 {
             DiagnosticEventLog.shared.record(
                 "transport",
-                "Cancelled \(stalled.count) transfer(s) after 900 seconds without progress",
+                "Cancelled \(stalled) transfer(s) after 900 seconds without progress",
                 level: .warning
             )
         }
-        stopWatchdogIfIdle()
     }
 
     func forget(transferID: UUID) async {
@@ -268,7 +338,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
     private func runtimeCounts() -> (waiters: Int, starting: Int, tracked: Int, awaitingDrain: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        return (waiters.values.reduce(0) { $0 + $1.count }, starting.count, lastProgressAt.count,
+        return (waiters.values.reduce(0) { $0 + $1.count }, starting.count, tracked.count,
                 eventsFinished || !relaunchCompletions.isEmpty)
     }
 
@@ -277,7 +347,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         waiters[transferID] = nil
         progressHandlers[transferID] = nil
         starting.remove(transferID)
-        lastProgressAt[transferID] = nil
+        tracked[transferID] = nil
         lock.unlock()
         stopWatchdogIfIdle()
     }
@@ -315,8 +385,15 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         }
     }
 
+    private func currentTask(for id: UUID, in tasks: [URLSessionTask]) -> URLSessionTask? {
+        lock.lock()
+        let expired = timedOutTasks
+        lock.unlock()
+        return tasks.first { $0.taskDescription == id.uuidString && !expired.contains($0.taskIdentifier) }
+    }
+
     private func reconcile(_ tasks: [URLSessionTask], request: URLRequest, file: URL, transferID: UUID) {
-        let existingTask = tasks.first { $0.taskDescription == transferID.uuidString }
+        let existingTask = currentTask(for: transferID, in: tasks)
         lock.lock()
         let hasWaiter = !(waiters[transferID]?.isEmpty ?? true)
         if !hasWaiter {
@@ -342,6 +419,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
                 task.cancel()
                 return
             }
+            noteProgress(for: transferID, bytesSent: task.countOfBytesSent)
             reporter?(task.countOfBytesSent, max(task.countOfBytesExpectedToSend, task.countOfBytesSent))
             if task.state == .suspended { task.resume() }
             DiagnosticEventLog.shared.record(
@@ -393,7 +471,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
     private func cancelTask(transferID: UUID) {
         session.getAllTasks { [weak self] tasks in
             guard let self else { return }
-            if let task = tasks.first(where: { $0.taskDescription == transferID.uuidString }) {
+            if let task = self.currentTask(for: transferID, in: tasks) {
                 task.cancel()
                 return
             }
@@ -411,7 +489,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         discarded.insert(transferID)
         let continuations = waiters.removeValue(forKey: transferID) ?? []
         progressHandlers[transferID] = nil
-        lastProgressAt[transferID] = nil
+        tracked[transferID] = nil
         lock.unlock()
         stopWatchdogIfIdle()
         // Checked continuations are not resumed automatically when their Swift
@@ -444,24 +522,12 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         let continuations = waiters.removeValue(forKey: transferID) ?? []
         progressHandlers[transferID] = nil
         starting.remove(transferID)
-        lastProgressAt[transferID] = nil
+        tracked[transferID] = nil
         lock.unlock()
         stopWatchdogIfIdle()
         guard !continuations.isEmpty else { return }
 
-        let outcome: Result<FileUploadResult, Error>
-        if stored.errorCode == NSURLErrorCancelled {
-            outcome = .failure(CancellationError())
-        } else if let detail = stored.errorDescription {
-            outcome = .failure(GPMCError(kind: .transport,
-                                         message: Self.describeFailure(detail, code: stored.errorCode)))
-        } else if let url = stored.url, let status = stored.statusCode,
-                  let response = HTTPURLResponse(url: url, statusCode: status,
-                                                 httpVersion: "HTTP/1.1", headerFields: stored.headers) {
-            outcome = .success(FileUploadResult(data: stored.body, response: response))
-        } else {
-            outcome = .failure(GPMCError(message: "Invalid server response."))
-        }
+        let outcome = Result { try stored.fileUploadResult() }
         for continuation in continuations { continuation.resume(with: outcome) }
     }
 
@@ -469,7 +535,7 @@ final class BackgroundFileUploadTransport: NSObject, FileUploadTransport, @unche
         resultsDirectory.appendingPathComponent(transferID.uuidString).appendingPathExtension("json")
     }
 
-    private func loadResult(for transferID: UUID) -> StoredResult? {
+    func loadResult(for transferID: UUID) -> StoredResult? {
         try? JSONDecoder().decode(StoredResult.self, from: Data(contentsOf: resultURL(for: transferID)))
     }
 
@@ -523,10 +589,11 @@ extension BackgroundFileUploadTransport: URLSessionDataDelegate, URLSessionTaskD
                     didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
                     totalBytesExpectedToSend: Int64) {
         guard let value = task.taskDescription, let transferID = UUID(uuidString: value) else { return }
-        noteProgress(for: transferID)
         lock.lock()
+        guard !timedOutTasks.contains(task.taskIdentifier) else { lock.unlock(); return }
         let reporter = progressHandlers[transferID]
         lock.unlock()
+        noteProgress(for: transferID, bytesSent: totalBytesSent)
         reporter?(totalBytesSent, max(totalBytesExpectedToSend, totalBytesSent))
     }
 
@@ -534,7 +601,7 @@ extension BackgroundFileUploadTransport: URLSessionDataDelegate, URLSessionTaskD
         guard let value = task.taskDescription, let transferID = UUID(uuidString: value) else { return }
         lock.lock()
         let body = responseBodies.removeValue(forKey: task.taskIdentifier) ?? Data()
-        let shouldDiscard = discarded.remove(transferID) != nil
+        let shouldDiscard = timedOutTasks.remove(task.taskIdentifier) != nil || discarded.remove(transferID) != nil
         lock.unlock()
         if shouldDiscard { return }
         let http = task.response as? HTTPURLResponse

@@ -19,6 +19,13 @@ struct BackupSelectionRules: Codable, Equatable, Sendable {
     var media: Media = .photosAndVideos
     var excludeScreenshots = false
     var excludeScreenRecordings = false
+    // Omit the default so v1 rules, scan fingerprints and saved date ranges
+    // keep their meaning when the user hasn't opted into additional frames.
+    private var allBurstFrames: Bool?
+    var includeAllBurstFrames: Bool {
+        get { allBurstFrames == true }
+        set { allBurstFrames = newValue ? true : nil }
+    }
     /// Absolute boundaries: start is inclusive; end is exclusive. The UI saves
     /// whole calendar days in the chosen timezone, including DST transitions.
     var startDate: Date? = nil
@@ -32,6 +39,7 @@ struct BackupSelectionRules: Codable, Equatable, Sendable {
 
     var summary: String {
         var parts = [media.title]
+        if includeAllBurstFrames && media != .videos { parts.append("all burst frames") }
         if excludeScreenshots { parts.append("no screenshots") }
         if excludeScreenRecordings { parts.append("no screen recordings") }
         if startDate != nil || endDateExclusive != nil { parts.append("capture date range") }

@@ -65,6 +65,121 @@ final class FileImportTests: XCTestCase {
         }
     }
 
+    func testFolderPreviewIsRecursiveAndCopiesOnlyConfirmedMediaIntoDurableRows() async throws {
+        let first = try source("IMG_0001.JPG", data: Data([1]))
+        let root = first.deletingLastPathComponent()
+        let nested = root.appendingPathComponent("Trips/Day 1", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data([2, 3]).write(to: nested.appendingPathComponent(first.lastPathComponent))
+        try Data([4, 5, 6]).write(to: nested.appendingPathComponent("movie.MOV"))
+        try Data([7]).write(to: nested.appendingPathComponent("notes.pdf"))
+        try Data([8]).write(to: root.appendingPathComponent(".hidden.jpg"))
+        let hidden = root.appendingPathComponent(".private", isDirectory: true)
+        try FileManager.default.createDirectory(at: hidden, withIntermediateDirectories: true)
+        try Data([9]).write(to: hidden.appendingPathComponent("private.png"))
+        let other = try source("outside.png")
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link.png"), withDestinationURL: other)
+        try FileManager.default.createSymbolicLink(at: nested.appendingPathComponent("linked"), withDestinationURL: other.deletingLastPathComponent())
+
+        let store = MemoryUploadQueuePersistence()
+        let queue = queue(store: store)
+        let controller = FileImportController()
+        await controller.previewFolder(root, for: queue)
+        let preview = try XCTUnwrap(controller.folderPreview, controller.notice ?? "")
+        XCTAssertTrue(queue.items.isEmpty)
+        XCTAssertNil(queue.backupSession)
+        XCTAssertEqual(preview.files.map(\.lastPathComponent), ["IMG_0001.JPG", "IMG_0001.JPG", "movie.MOV"])
+        XCTAssertEqual(preview.knownBytes, 6)
+        XCTAssertEqual(preview.unknownSizes, 0)
+        // New contents are not implicitly selected after the preview.
+        try Data([10]).write(to: nested.appendingPathComponent("later.jpg"))
+        await controller.importPreviewedFolder(into: queue, protectFreeStorage: false)
+        defer { queue.cancelAll() }
+        XCTAssertNil(controller.folderPreview)
+        XCTAssertNil(controller.notice)
+        let copies = try queue.items.map { item -> ImportedMediaFile in
+            guard case .importedFile(let file) = item.source else { throw CocoaError(.fileReadUnknown) }
+            return file
+        }
+        XCTAssertEqual(try copies.map { try Data(contentsOf: $0.url) }, [Data([1]), Data([2, 3]), Data([4, 5, 6])])
+        XCTAssertEqual(Set(copies.map(\.id)).count, 3)
+        let saved = try JSONEncoder().encode(XCTUnwrap(store.snapshot))
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains(root.lastPathComponent))
+        XCTAssertEqual(store.snapshot?.items.count, 3)
+        XCTAssertEqual(try Data(contentsOf: first), Data([1]))
+    }
+
+    func testFolderPlaceholderIsCountedOnceAndNeverUploadedAsTheMedia() async throws {
+        let visible = try source("cloud.heic", data: Data([1, 2]))
+        let root = visible.deletingLastPathComponent()
+        for name in [".cloud.heic.icloud", ".other.jpg.icloud", "..secret.png.icloud", ".notes.txt.icloud"] {
+            try Data([7, 8, 9]).write(to: root.appendingPathComponent(name))
+        }
+        let queue = queue()
+        let controller = FileImportController()
+        await controller.previewFolder(root, for: queue)
+        let plan = try XCTUnwrap(controller.folderPreview)
+        XCTAssertEqual(plan.files.map(\.lastPathComponent), ["cloud.heic", "other.jpg"])
+        XCTAssertEqual(plan.knownBytes, 2)
+        XCTAssertEqual(plan.unknownSizes, 1)
+        await controller.importPreviewedFolder(into: queue, protectFreeStorage: false)
+        defer { queue.cancelAll() }
+        XCTAssertEqual(queue.items.map(\.name), ["cloud.heic"])
+        XCTAssertEqual(queue.items.first?.byteCount, 2)
+        XCTAssertTrue(controller.notice?.contains("other.jpg") == true)
+        XCTAssertFalse(queue.backupSession?.scanComplete ?? true)
+    }
+
+    func testFolderPreviewCannotCrossAccountsAndCancellationLeavesNoSession() async throws {
+        let folder = try source().deletingLastPathComponent()
+        let queue = queue()
+        let controller = FileImportController()
+        await controller.previewFolder(folder, for: queue)
+        XCTAssertNotNil(controller.folderPreview)
+        controller.cancel()
+        await controller.importPreviewedFolder(into: queue, protectFreeStorage: false)
+        XCTAssertTrue(queue.items.isEmpty)
+        XCTAssertNil(queue.backupSession)
+        await controller.previewFolder(folder, for: queue)
+        queue.activateAccount("other@example.com")
+        await controller.importPreviewedFolder(into: queue, protectFreeStorage: false)
+        XCTAssertTrue(queue.items.isEmpty)
+        XCTAssertNil(controller.folderPreview)
+        XCTAssertNil(queue.backupSession)
+    }
+
+    func testFolderReplacementLinkAfterPreviewCannotImportOutsideTheSelection() async throws {
+        let root = try source("notes.txt").deletingLastPathComponent()
+        let nested = root.appendingPathComponent("initial", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data([1]).write(to: nested.appendingPathComponent("photo.jpg"))
+        let outside = try source("photo.jpg").deletingLastPathComponent()
+        let queue = queue()
+        let controller = FileImportController()
+        await controller.previewFolder(root, for: queue)
+        XCTAssertEqual(controller.folderPreview?.files.count, 1)
+        try FileManager.default.removeItem(at: nested)
+        try FileManager.default.createSymbolicLink(at: nested, withDestinationURL: outside)
+        await controller.importPreviewedFolder(into: queue, protectFreeStorage: false)
+        XCTAssertTrue(queue.items.isEmpty)
+        XCTAssertNotNil(controller.notice)
+    }
+
+    func testImportStopsAtStorageFailureAndKeepsEarlierCopies() async throws {
+        let file = try await imported(source())
+        let queue = queue()
+        let controller = FileImportController { url in
+            if url.lastPathComponent == "first.jpg" { return file }
+            XCTAssertEqual(url.lastPathComponent, "second.jpg")
+            throw MediaFileImporter.Failure.insufficientSpace
+        }
+        await controller.importFiles([try source("first.jpg"), try source("second.jpg"), try source("third.jpg")], into: queue)
+        XCTAssertEqual(queue.items.map(\.source), [.importedFile(file)])
+        XCTAssertTrue(controller.notice?.contains("2 of 3") == true)
+        XCTAssertFalse(queue.backupSession?.scanComplete ?? true)
+        queue.cancelAll()
+    }
+
     func testPendingFileRestoresWithoutACheckpointAndSurvivesStorageCleanup() async throws {
         let file = try await imported(source())
         let store = MemoryUploadQueuePersistence()
@@ -74,7 +189,7 @@ final class FileImportTests: XCTestCase {
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(MediaExporter.root.path),
                        "source identity must survive an app container path change")
         let decoded = try JSONDecoder().decode(UploadQueueSnapshot.self, from: data)
-        MediaFileImporter.releaseProtection(file) // Model a new process.
+        MediaExporter.releaseProtection(for: file.url) // Model a new process.
         let restored = queue(store: MemoryUploadQueuePersistence(snapshot: decoded))
         XCTAssertEqual(restored.items.first?.source, .importedFile(file))
         XCTAssertEqual(restored.items.first?.name, file.filename)

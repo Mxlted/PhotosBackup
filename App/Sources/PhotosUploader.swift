@@ -113,6 +113,7 @@ struct PhotosUploader {
             }
             var checkpoint = restoredCheckpoint
             if let restoredCheckpoint,
+               restoredCheckpoint.prepared?.receipt == nil, options.restoredTransfer == nil,
                !FileManager.default.fileExists(atPath: restoredCheckpoint.filePath) {
                 checkpoint = nil
                 await emit(.checkpoint(nil))
@@ -200,9 +201,13 @@ struct PhotosUploader {
             }
             let completed: PreparedUpload
             do {
-                completed = try await client.transfer(prepared, file: checkpoint.fileURL, transferID: id,
-                                                      foreground: checkpoint.continuesAfterProcessExit == false) { phase in
-                    relay.report(phase.itemState)
+                if let restored = options.restoredTransfer {
+                    completed = try await client.completedTransfer(prepared, result: restored.fileUploadResult())
+                } else {
+                    completed = try await client.transfer(prepared, file: checkpoint.fileURL, transferID: id,
+                                                          foreground: checkpoint.continuesAfterProcessExit == false) { phase in
+                        relay.report(phase.itemState)
+                    }
                 }
                 await relay.flush()
             } catch {

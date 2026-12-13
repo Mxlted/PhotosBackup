@@ -22,13 +22,12 @@ without a desktop companion or hosted service.
 - Exchange the token for a Google Photos credential entirely on the device.
 - Select albums from the local Photos library.
 - Queue individual photos, videos, or all items in selected albums.
-- Import photos and videos with **Activity → Add from Files**, including files
-  from iCloud Drive and other providers available in the Files picker. Local
-  upload copies survive restarts and retries; the source files are left in place.
+- Import individual photos and videos or preview a whole folder in **Activity**.
+  Queued copies survive restarts and retries. The source files stay in place.
 - Show hashing, duplicate-check, upload, and finalization progress per item.
 - Inspect **Backup Status** from **Home → Backup details** for the selected scope,
   scan freshness, remembered completions, required components, unknown coverage, and actual Google confirmations.
-- Preview and apply photo/video, screenshot, screen-recording, and capture-date rules.
+- Preview and apply photo/video, burst, screenshot, screen-recording, and capture-date rules.
 - Optionally retain both the current edit and the unedited original.
 - Optionally gate new preparation by charging, battery, temperature, and free storage.
 - Filter and search Activity, view local thumbnails, and retry selected failures.
@@ -88,7 +87,7 @@ Photos credential, and an authenticated `photosdata-pa` request succeeds.
 The Xcode project, app target, and scheme are named `PhotosBackup`; the
 user-facing app is named **Photos Backup**.
 
-Latest release: **0.5.0** ([releases](https://github.com/Mxlted/PhotosBackup/releases)).
+The latest release is [**0.6.0**](https://github.com/Mxlted/PhotosBackup/releases/tag/0.6.0).
 Every push to `main` and pull request runs protocol tests on macOS and the
 offline suite on an iPhone simulator. CI explicitly excludes the 2 live tests.
 
@@ -171,6 +170,12 @@ selections bypass rules; already queued work is kept. A picker batch joining an
 unfinished album session does not replace the outstanding scope scan: use **Back
 Up Now** to complete it. Rules never delete media or successful history.
 
+**Include every burst frame** is off by default. Turn it on to include all
+accessible frames from bursts in the selected albums, including older bursts.
+Check the preview before saving, since this can add many photos. The option
+leaves Hidden album access unchanged. Picking an individual frame by hand
+queues just that frame.
+
 **Settings → Battery & device care** provides optional charging, battery, thermal and
 free-storage admission controls, all initially off. They resume eligible work when
 conditions recover without overriding your Pause or Stop. Storage protection reserves
@@ -189,9 +194,15 @@ original/edit, rule, notification, and platform details.
 
 ## Uploading from Files
 
-Open **Activity → Add from Files**, select photos or videos, and confirm the
-selection. The Files picker can download items from iCloud Drive or another
-configured provider; that download follows the provider's own network behavior.
+Use **Activity → Add from Files** for individual photos and videos. For a
+one-time import, use **Activity → Add a folder**. Review the number of files
+and their total size when available, then choose **Import** or **Cancel**.
+The folder scan includes subfolders and skips hidden entries, packages, and
+symbolic links. The app does not keep access to the folder or watch for changes.
+To include files added later, pick the folder again.
+
+Keep the app open while it copies your selection. Files may download items
+from iCloud Drive or another provider using the provider's network settings.
 Photos Backup's upload connection preference still controls sending them to Google.
 Photos library permission is not needed for these files.
 
@@ -205,8 +216,9 @@ The app keeps a local copy while an item is queued or needs a retry. A successfu
 backup, stopping its pending upload with **Stop Backup**, or clearing its finished
 Activity row removes that copy. **Cancel** beside the import progress stops adding
 files while leaving already queued uploads in place.
-Your source file remains untouched. Import errors identify the affected files;
-other readable files in the selection are still queued.
+Your source files remain untouched. A file that fails to open is skipped.
+If the device runs out of space or the queue cannot be saved, the import
+stops. Earlier saved copies stay in Activity.
 
 ## Reporting a problem
 
@@ -394,8 +406,9 @@ Android master token → Photos access token → private Photos API
   **Check backed-up photos** buttons queue the whole matching selection and its required
   components at once, so the count they report is the full run and the queue's
   concurrency setting decides how much of it moves at a time.
-  iOS 16+ background scans use a persistent PhotoKit change token; iOS 15 and
-  expired-token recovery use a correctness-first current-library scan. The token
+  iOS 16+ background scans with full access use a persistent PhotoKit change
+  token. Limited access, missing metadata, an expired token, and iOS 15
+  require a fresh scan of the accessible selection. The token
   advances once a scan's sources have all been handed to the queue, so a
   saturated queue stops re-enumerating the library on every window.
   Foreground and fallback scans compare saved asset revisions so edits are

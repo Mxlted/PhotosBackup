@@ -2,13 +2,14 @@ import Combine
 import SwiftUI
 
 struct UploadsView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @EnvironmentObject private var account: PhotosAccount
     @EnvironmentObject private var queue: UploadQueue
     @EnvironmentObject private var preferences: BackupPreferences
     @EnvironmentObject private var automaticBackup: AutomaticBackupCoordinator
     let onBlackScreen: () -> Void
     @State private var showPicker = false
-    @State private var showFilePicker = false
+    @State private var filePicker: FilePicker.Mode?
     @State private var showingStopBackupConfirmation = false
     @State private var inspectedFailure: FailureDetail?
     @State private var filter: ActivityFilter = .all
@@ -69,11 +70,23 @@ struct UploadsView: View {
             .sheet(isPresented: $showPicker) {
                 PhotoPicker { sources in enqueue(sources) }.ignoresSafeArea()
             }
-            .sheet(isPresented: $showFilePicker) {
-                FilePicker { urls in
-                    showFilePicker = false
-                    Task { await fileImport.importFiles(urls, into: queue) }
+            .sheet(item: $filePicker) { mode in
+                FilePicker(mode: mode) { urls in
+                    filePicker = nil
+                    guard let first = urls.first else { return }
+                    Task {
+                        if mode == .folder {
+                            await fileImport.previewFolder(first, for: queue)
+                        } else {
+                            await fileImport.importFiles(urls, into: queue,
+                                protectFreeStorage: preferences.admissionSettings.protectFreeStorage)
+                        }
+                    }
                 }.ignoresSafeArea()
+            }
+            .onChange(of: queue.activeAccountScope) { _ in
+                filePicker = nil
+                fileImport.cancel()
             }
             .sheet(item: $inspectedFailure) { failure in failureSheet(failure) }
             .alert("Files import", isPresented: Binding(
@@ -181,27 +194,21 @@ struct UploadsView: View {
             }
             .buttonStyle(.plain)
             .disabled(!account.status.isUsable)
-            Button { showFilePicker = true } label: {
-                HStack(spacing: 12) {
-                    FeatureIcon(symbol: "folder.badge.plus", size: 42)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Add from Files").font(.headline).foregroundStyle(.primary)
-                        Text("Choose photos or videos from your files").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: "plus.circle.fill")
-                        .font(.title3).foregroundStyle(BackupTheme.blue)
-                }
-                .padding(.vertical, 8)
+            if let preview = fileImport.folderPreview {
+                folderPreview(preview)
+            } else {
+                fileButton(.files, symbol: "doc.badge.plus", title: "Add from Files",
+                           detail: "Choose individual photos or videos")
+                fileButton(.folder, symbol: "folder.badge.plus", title: "Add a folder",
+                           detail: "Preview photos and videos in all subfolders")
             }
-            .buttonStyle(.plain)
-            .disabled(!account.status.isUsable || fileImport.progress != nil)
             if let progress = fileImport.progress {
                 HStack(spacing: 12) {
                     ProgressView()
                     Text(progress).font(.subheadline).foregroundStyle(.secondary)
                     Spacer()
                     Button("Cancel") { fileImport.cancel() }
+                        .buttonStyle(.borderless)
                         .accessibilityLabel("Cancel remaining file imports")
                 }
             }
@@ -209,6 +216,57 @@ struct UploadsView: View {
             if !account.status.isUsable { Text("Connect a Google Photos account before starting a backup.") }
             else { Text("Files uploads back up each selected file as it is. Your source files stay in place.") }
         }
+    }
+
+    private func fileButton(_ mode: FilePicker.Mode, symbol: String, title: String, detail: String) -> some View {
+        Button { filePicker = mode } label: {
+            HStack(spacing: 12) {
+                FeatureIcon(symbol: symbol, size: 42)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline).foregroundStyle(.primary)
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "plus.circle.fill")
+                    .font(.title3).foregroundStyle(BackupTheme.blue)
+            }
+            .padding(.vertical, 8)
+        }
+        .buttonStyle(.plain)
+        .disabled(!account.status.isUsable || fileImport.progress != nil)
+    }
+
+    private func folderPreview(_ preview: MediaFolderScan) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(preview.folder.lastPathComponent, systemImage: "folder").font(.headline)
+            let size = ByteCountFormatter.string(fromByteCount: preview.knownBytes, countStyle: .file)
+            let total = preview.files.count == 1 ? "1 file" : "\(preview.files.count.formatted()) files"
+            Text(preview.unknownSizes == 0 ? "\(total) · \(size)" : "\(total) · Total size unavailable")
+                .font(.subheadline.weight(.medium))
+            Text("Includes subfolders. This one-time import may download files to this iPhone before upload.")
+                .font(.footnote).foregroundStyle(.secondary)
+            if preview.unreadable > 0 {
+                let skipped = preview.unreadable == 1 ? "1 item" : "\(preview.unreadable.formatted()) items"
+                Label("\(skipped) couldn’t be checked and will be skipped.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            if dynamicTypeSize.isAccessibilitySize { VStack(alignment: .leading) { folderActions } }
+            else { HStack { folderActions } }
+        }
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var folderActions: some View {
+        Button("Import") {
+            Task {
+                await fileImport.importPreviewedFolder(into: queue,
+                    protectFreeStorage: preferences.admissionSettings.protectFreeStorage)
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!account.status.isUsable)
+        Button("Cancel", role: .cancel) { fileImport.cancel() }.buttonStyle(.bordered)
     }
 
     private func pausedSection(_ reason: String) -> some View {

@@ -556,6 +556,11 @@ actor GPMCClient {
         let result = try await transport.upload(request, fromFile: file, transferID: transferID) { sent, expected in
             phase(.sending(sent: sent, total: expected > 0 ? expected : total))
         }
+        return try completedTransfer(prepared, result: result)
+    }
+
+    /// Live and restored PUT responses must pass exactly the same checks.
+    func completedTransfer(_ prepared: PreparedUpload, result: FileUploadResult) throws -> PreparedUpload {
         let (receipt, _) = try checked(result.data, result.response, operation: "file transfer")
         try Self.validateReceipt(receipt)
         var completed = prepared

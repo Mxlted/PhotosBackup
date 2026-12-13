@@ -100,44 +100,30 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
     }
 
     func requiresFullScan(for scope: BackupScopeDescriptor) -> Bool {
-        guard let stored = load(), stored.context == scope.fingerprint,
+        requiresFullScan(for: scope, stored: load())
+    }
+
+    private func requiresFullScan(for scope: BackupScopeDescriptor, stored: StoredState?) -> Bool {
+        // The set granted under Limited Access can change without changing
+        // authorization status or the assets' own revisions.
+        guard !scope.isLimited, let stored, stored.context == scope.fingerprint,
               stored.revisions != nil, stored.coverageIsCurrent == true,
+              stored.manifest?.unavailableMetadataCount == 0,
               stored.manifest?.scope == scope else { return true }
         return false
     }
 
     /// History only changes the candidates; metadata rules and component planning
     /// are shared with the full scan. All PhotoKit enumeration runs off-main.
-    func scan(albums: PhotoAlbumStore, selectedAlbumIDs: Set<String>, accountIdentifier: String?,
-              rules: BackupSelectionRules = .init(), includeLivePhotoMotion: Bool = false,
-              includeOriginals: Bool = false) async -> Scan {
-        await prepareScan(selectedAlbumIDs: selectedAlbumIDs, accountIdentifier: accountIdentifier,
-                          rules: rules, includeLivePhotoMotion: includeLivePhotoMotion,
-                          includeOriginals: includeOriginals, authorization: albums.authorization.rawValue,
-                          forceFullScan: false)
-    }
-
-    func scanAll(albums: PhotoAlbumStore, selectedAlbumIDs: Set<String>, accountIdentifier: String?,
-                 rules: BackupSelectionRules = .init(), includeLivePhotoMotion: Bool = false,
-                 includeOriginals: Bool = false) async -> Scan {
-        await prepareScan(selectedAlbumIDs: selectedAlbumIDs, accountIdentifier: accountIdentifier,
-                          rules: rules, includeLivePhotoMotion: includeLivePhotoMotion,
-                          includeOriginals: includeOriginals, authorization: albums.authorization.rawValue,
-                          forceFullScan: true)
-    }
-
-    private func prepareScan(selectedAlbumIDs: Set<String>, accountIdentifier: String?, rules: BackupSelectionRules,
-                             includeLivePhotoMotion: Bool, includeOriginals: Bool, authorization: Int,
-                             forceFullScan: Bool) async -> Scan {
-        let descriptor = scope(selectedAlbumIDs: selectedAlbumIDs, accountIdentifier: accountIdentifier,
-                               rules: rules, includeLivePhotoMotion: includeLivePhotoMotion,
-                               includeOriginals: includeOriginals, authorization: authorization)
+    func scan(scope descriptor: BackupScopeDescriptor, forceFullScan: Bool = false) async -> Scan {
+        guard descriptor.canRead, descriptor.libraryRevision == libraryRevision else {
+            return Scan(sources: [], scope: descriptor, fullScan: false)
+        }
         let stored = load()
-        let sameContext = stored?.context == descriptor.fingerprint
-        let oldToken = sameContext ? stored?.token : nil
-        let canUseHistory = !forceFullScan && !requiresFullScan(for: descriptor)
+        let canUseHistory = !forceFullScan && !requiresFullScan(for: descriptor, stored: stored)
+        let oldToken = canUseHistory ? stored?.token : nil
         let reader = Task.detached(priority: .utility) {
-            BackupScopeReader.read(scope: descriptor, priorToken: canUseHistory ? oldToken : nil)
+            BackupScopeReader.read(scope: descriptor, priorToken: oldToken)
         }
         let result = await withTaskCancellationHandler(operation: { await reader.value }, onCancel: { reader.cancel() })
         guard !Task.isCancelled, !result.cancelled, descriptor.libraryRevision == libraryRevision else {

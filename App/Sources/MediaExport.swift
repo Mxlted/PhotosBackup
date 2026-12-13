@@ -107,7 +107,7 @@ actor MediaExporter {
             try FileManager.default.copyItem(at: file, to: destination)
             return destination
         } catch {
-            try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
+            Self.discardStagedFile(destination)
             throw error
         }
     }
@@ -133,7 +133,18 @@ actor MediaExporter {
         }
     }
 
+    /// Cleanup may have taken its snapshot before an export, picker copy or
+    /// Files import even started. Protect creation through discard across all
+    /// exporter instances. On relaunch the saved queue supplies ownership.
+    private final class StagingProtection: @unchecked Sendable {
+        let lock = NSLock()
+        var directories: Set<URL> = []
+    }
+    private static let protection = StagingProtection()
+
     static func stage(named name: String) throws -> URL {
+        protection.lock.lock()
+        defer { protection.lock.unlock() }
         let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try? FileManager.default.setAttributes(
@@ -141,8 +152,24 @@ actor MediaExporter {
             ofItemAtPath: directory.path
         )
         try? (directory as NSURL).setResourceValue(true, forKey: .isExcludedFromBackupKey)
-        let safe = name.isEmpty ? "item" : name
-        return directory.appendingPathComponent(safe)
+        protection.directories.insert(directory.standardizedFileURL)
+        let basename = (name as NSString).lastPathComponent
+        let safe = ["", ".", "..", "/"].contains(basename) ? "item" : basename
+        return directory.appendingPathComponent(safe, isDirectory: false)
+    }
+
+    static func releaseProtection(for file: URL) {
+        protection.lock.lock()
+        defer { protection.lock.unlock() }
+        protection.directories.remove(file.standardizedFileURL.deletingLastPathComponent())
+    }
+
+    static func discardStagedFile(_ file: URL) {
+        let directory = file.standardizedFileURL.deletingLastPathComponent()
+        guard directory.deletingLastPathComponent() == root.standardizedFileURL,
+              UUID(uuidString: directory.lastPathComponent) != nil else { return }
+        releaseProtection(for: file)
+        try? FileManager.default.removeItem(at: directory)
     }
 
     /// Remove only orphaned staging directories. Files named by restored queue
@@ -153,7 +180,12 @@ actor MediaExporter {
             at: Self.root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
         ) else { return }
         for child in children where !retainedDirectories.contains(child.standardizedFileURL) {
-            MediaFileImporter.removeIfUnprotected(child)
+            Self.protection.lock.lock()
+            let inUse = Self.protection.directories.contains(child.standardizedFileURL)
+            Self.protection.lock.unlock()
+            // Each owner creates a new UUID. An existing orphan can never
+            // become the staging directory of another export.
+            if !inUse { try? FileManager.default.removeItem(at: child) }
         }
     }
 
@@ -170,7 +202,7 @@ actor MediaExporter {
             do {
                 return try describe(url, filename: url.lastPathComponent, modified: nil, temporary: true)
             } catch {
-                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                Self.discardStagedFile(url)
                 throw error
             }
         case .livePhotoMotion(let identifier):
@@ -187,7 +219,7 @@ actor MediaExporter {
     /// Remove a staged file once the queue is finished with it.
     func discard(_ media: ExportedMedia) {
         guard media.temporary else { return }
-        try? FileManager.default.removeItem(at: media.url.deletingLastPathComponent())
+        Self.discardStagedFile(media.url)
     }
 
     /// The resource to upload, in order of preference: the one the Google Photos
@@ -233,7 +265,7 @@ actor MediaExporter {
     }
 
     private func exportOriginal(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+        guard let asset = MediaLibrary.asset(identifier) else {
             throw Failure.missingAsset
         }
         let resources = PHAssetResource.assetResources(for: asset)
@@ -257,7 +289,7 @@ actor MediaExporter {
     }
 
     private func exportAsset(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+        guard let asset = MediaLibrary.asset(identifier) else {
             throw Failure.missingAsset
         }
         let resources = PHAssetResource.assetResources(for: asset)
@@ -286,7 +318,7 @@ actor MediaExporter {
     /// original's name. Any other stacked edit settles without an upload: the
     /// Google Photos app is only known to check this version for its own.
     private func exportEditBase(_ identifier: String, allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+        guard let asset = MediaLibrary.asset(identifier) else {
             throw Failure.missingAsset
         }
         let resources = PHAssetResource.assetResources(for: asset)
@@ -332,7 +364,7 @@ actor MediaExporter {
     /// is needed, to name the item the motion is attached to.
     private func exportMotion(_ identifier: String, original: Bool = false,
                               allowsNetworkAccess: Bool) async throws -> ExportedMedia {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject else {
+        guard let asset = MediaLibrary.asset(identifier) else {
             throw Failure.missingAsset
         }
         let resources = PHAssetResource.assetResources(for: asset)
@@ -362,17 +394,17 @@ actor MediaExporter {
         do {
             try await PHAssetResourceManager.default().writeData(for: resource, toFile: destination, options: options)
         } catch {
-            try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
+            Self.discardStagedFile(destination)
             throw Self.readFailure(error, allowsNetworkAccess: allowsNetworkAccess)
         }
         do {
-            return try describe(destination, filename: filename,
+            return try describe(destination, filename: destination.lastPathComponent,
                                 modified: asset.creationDate ?? asset.modificationDate, temporary: true)
         } catch {
             // `describe` rejects an empty file. The write itself succeeded, so
             // the earlier cleanup did not run and the directory would linger
             // until the next launch's purge.
-            try? FileManager.default.removeItem(at: destination.deletingLastPathComponent())
+            Self.discardStagedFile(destination)
             throw error
         }
     }
@@ -420,6 +452,25 @@ actor MediaExporter {
 /// Photo library permission, kept separate so the picker can be used without it
 /// and the asset path can simply be skipped when it is not granted.
 enum MediaLibrary {
+    /// The same choice applies to album totals, previews, history and scans.
+    /// Burst membership is independent of the user's Hidden album.
+    static func fetchOptions(allBurstFrames: Bool, newestFirst: Bool = false) -> PHFetchOptions {
+        let options = PHFetchOptions()
+        options.includeAllBurstAssets = allBurstFrames
+        options.predicate = NSPredicate(
+            format: "mediaType == %d OR mediaType == %d",
+            PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue
+        )
+        if newestFirst { options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)] }
+        return options
+    }
+
+    /// Resolve only the requested frame. Changing preferences must not make
+    /// a queued frame disappear, or expand a manual selection to its siblings.
+    static func asset(_ identifier: String) -> PHAsset? {
+        PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: fetchOptions(allBurstFrames: true)).firstObject
+    }
+
     static var isReadable: Bool {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         return status == .authorized || status == .limited

@@ -86,6 +86,16 @@ struct BackupRulesView: View {
                 Toggle("Skip screenshots", isOn: $draft.excludeScreenshots)
                 Divider()
                 Toggle("Skip screen recordings", isOn: $draft.excludeScreenRecordings)
+                if draft.media != .videos {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Include every burst frame", isOn: $draft.includeAllBurstFrames)
+                        Text("Normally Photos includes the main photo and the frames you picked. Turning this on adds every accessible frame, including older bursts.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             .font(.subheadline)
             .tint(BackupTheme.blue)

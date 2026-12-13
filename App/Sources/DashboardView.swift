@@ -98,8 +98,8 @@ struct DashboardView: View {
                 refreshBackedUpCounts()
             }
             .onChange(of: preferences.selectedAlbumIDs) { _ in refreshBackedUpCounts() }
-            .onChange(of: albums.albums) { _ in refreshBackedUpCounts() }
-            .onChange(of: queue.completedSourceKeys) { _ in refreshBackedUpCounts() }
+            .onChange(of: albums.refreshRevision) { _ in refreshBackedUpCounts() }
+            .onChange(of: queue.albumProgressRevision) { _ in refreshBackedUpCounts() }
         }
         .navigationViewStyle(.stack)
     }
@@ -446,8 +446,7 @@ struct DashboardView: View {
     }
 
     private func refreshBackedUpCounts() {
-        albums.refreshBackedUpCounts(for: preferences.selectedAlbumIDs,
-                                     isBackedUp: queue.backedUpAssetLookup())
+        albums.refreshBackedUpCounts(for: preferences.selectedAlbumIDs, queue: queue)
     }
 
     private func backUpSelectedAlbums() {

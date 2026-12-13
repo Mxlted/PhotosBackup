@@ -11,6 +11,9 @@ struct UploadOptions: Equatable, Sendable {
     var allowsICloudDownload = true
     /// Picker-only copies cannot establish originals or paired-motion requirements.
     var requiresVariantMetadata = false
+    /// A single worker's completed PUT. Passing the decoded response through
+    /// admission prevents a missing or corrupt result from starting a new PUT.
+    var restoredTransfer: BackgroundFileUploadTransport.StoredResult?
 }
 
 /// One row of the activity list.
@@ -217,6 +220,7 @@ final class UploadQueue: ObservableObject {
     private let sleeper: @Sendable (Double) async -> Void
     private let persistence: UploadQueuePersisting?
     private let checkpointCleaner: UploadCheckpointCleaner?
+    private let storedResult: (UUID) -> BackgroundFileUploadTransport.StoredResult?
     private var running: [UUID: Task<Void, Never>] = [:]
     private var userCancelled: Set<UUID> = []
     private var requeueCancelled: Set<UUID> = []
@@ -224,6 +228,9 @@ final class UploadQueue: ObservableObject {
     /// The durable per-account set of sources known to be backed up. Published
     /// because the dashboard's "Backed up" metric is derived from its count.
     @Published private(set) var completedSourceKeys: Set<String> = []
+    /// One inexpensive signal for album progress. Watching the entire ledger
+    /// from SwiftUI retains a copy across each insertion on a large library.
+    private(set) var albumProgressRevision: UInt64 = 0
     @Published private(set) var backupSession: BackupSession?
     @Published private(set) var remoteConfirmations: [String: Date] = [:]
     var activeAccountScope: String? { accountIdentifier.map(BackupSession.accountScope) }
@@ -362,6 +369,7 @@ final class UploadQueue: ObservableObject {
          maxAttempts: Int = 3,
          persistence: UploadQueuePersisting? = nil,
          checkpointCleaner: UploadCheckpointCleaner? = nil,
+         storedResult: @escaping (UUID) -> BackgroundFileUploadTransport.StoredResult? = { _ in nil },
          preparationMarkers: PreparationMarkerStoring? = nil,
          sleeper: @escaping @Sendable (Double) async -> Void = { seconds in
              try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -371,6 +379,7 @@ final class UploadQueue: ObservableObject {
         self.maxAttempts = max(1, maxAttempts)
         self.persistence = persistence
         self.checkpointCleaner = checkpointCleaner
+        self.storedResult = storedResult
         self.preparationMarkers = preparationMarkers
         self.sleeper = sleeper
     }
@@ -467,10 +476,6 @@ final class UploadQueue: ObservableObject {
         var acceptedKeys: Set<String> = []
         var consideredIDs: Set<UUID> = []
         for source in sources {
-            if let limit, accepted.count >= max(0, limit) {
-                reachedLimit = true
-                break
-            }
             if skippingExisting {
                 if let key = source.queueDeduplicationKey {
                     if let existing = indexBySourceKey[key], items[existing].state != .done,
@@ -482,13 +487,22 @@ final class UploadQueue: ObservableObject {
                     if isAlreadyTracked || accepted.contains(where: { $0.source == source }) { continue }
                 }
             }
+            // A tail of already-backed-up rows is not a truncated batch.
+            // Only withhold the PhotoKit token for an actual new obligation.
+            if let limit, accepted.count >= max(0, limit) {
+                reachedLimit = true
+                break
+            }
             accepted.append(UploadItem(source: source))
         }
+        let previousMemberCount = backupSession?.itemIDs.count
         if !accepted.isEmpty { ensureSession() }
         backupSession?.itemIDs.formUnion(accepted.map(\.id))
         backupSession?.itemIDs.formUnion(consideredIDs)
         appendRows(accepted)
-        persistNow()
+        if !accepted.isEmpty || previousMemberCount != backupSession?.itemIDs.count || persistenceWarning != nil {
+            persistNow()
+        }
         pump()
         if !accepted.isEmpty {
             DiagnosticEventLog.shared.record(
@@ -691,11 +705,11 @@ final class UploadQueue: ObservableObject {
     /// Live Photo motions and Google Photos edit bases are recorded in the same
     /// ledger under their own keys but are not counted: they add to a photo
     /// already counted here.
-    var completedSourceCount: Int {
-        completedSourceKeys.count - completedSourceKeys.lazy.filter {
-            $0.hasPrefix(Self.motionKeyPrefix) || $0.hasPrefix(Self.editBaseKeyPrefix)
-                || $0.hasPrefix("original:") || $0.hasPrefix("originalmotion:")
-        }.count
+    private(set) var completedSourceCount = 0
+
+    private static func countsAsSource(_ key: String) -> Bool {
+        !key.hasPrefix(motionKeyPrefix) && !key.hasPrefix(editBaseKeyPrefix)
+            && !key.hasPrefix("original:") && !key.hasPrefix("originalmotion:")
     }
 
     /// Ledger prefix of a Google Photos edit's base version, keyed by asset.
@@ -730,6 +744,8 @@ final class UploadQueue: ObservableObject {
         let forgotten = directKeys.intersection(completedSourceKeys).count
         let keys = Self.relatedKeys(for: sources).intersection(completedSourceKeys)
         guard !keys.isEmpty else { return 0 }
+        completedSourceCount -= keys.lazy.filter(Self.countsAsSource).count
+        if keys.contains(where: { $0.hasPrefix("asset:") }) { albumProgressRevision &+= 1 }
         completedSourceKeys.subtract(keys)
         remoteConfirmations = remoteConfirmations.filter { !keys.contains($0.key) }
         items.removeAll { item in
@@ -797,9 +813,14 @@ final class UploadQueue: ObservableObject {
     /// Forget + re-enqueue in one step for Settings. The worker's hash lookup
     /// short-circuits items still in the cloud to `alreadyBackedUp`; only
     /// genuinely missing bytes are uploaded again.
-    /// Returns `(forgotten, enqueued)`.
+    struct Reverification {
+        let forgotten: Int
+        let outcome: EnqueueOutcome
+        var enqueued: Int { outcome.accepted.count }
+    }
+
     @discardableResult
-    func reverify(_ sources: [MediaSource], limit: Int? = nil) -> (forgotten: Int, enqueued: Int) {
+    func reverify(_ sources: [MediaSource], limit: Int? = nil) -> Reverification {
         // A previously completed still can have an old motion transfer still
         // running. Retire that work before scheduling a fresh still/recheck.
         let completed = sources.filter {
@@ -807,8 +828,8 @@ final class UploadQueue: ObservableObject {
         }
         let forgotten = forgetCompletedSources(for: sources)
         invalidateChangedSources(completed)
-        let enqueued = enqueue(sources, skippingExisting: true, limit: limit).count
-        return (forgotten, enqueued)
+        let outcome = enqueueReportingLimit(sources, skippingExisting: true, limit: limit)
+        return Reverification(forgotten: forgotten, outcome: outcome)
     }
 
     /// Select and restore the durable queue for the connected account. A queue
@@ -833,6 +854,8 @@ final class UploadQueue: ObservableObject {
         accountIdentifier = normalized
         items = []
         rebuildDerivedState()
+        completedSourceCount = 0
+        albumProgressRevision &+= 1
         completedSourceKeys = []
         completionLedgerHealthy = true
         haltReason = nil
@@ -920,6 +943,7 @@ final class UploadQueue: ObservableObject {
     /// Keep overrides for other accounts until each ledger has been repaired.
     private func restoreCompletions(from snapshot: UploadQueueSnapshot?, for identifier: String,
                                     persistence: UploadQueuePersisting) throws {
+        defer { completedSourceCount = completedSourceKeys.lazy.filter(Self.countsAsSource).count }
         if let override = completionLedgerOverrides[identifier] {
             completedSourceKeys = Set(override)
             if persistence.storesCompletionLedgerSeparately {
@@ -1076,11 +1100,26 @@ final class UploadQueue: ObservableObject {
     /// margin for iOS's ~30s relaunch window while covering an auth refresh
     /// plus the small commit RPC.
     func waitUntilBackgroundTransfersHandled() async {
+        // A second delivery can arrive without an execution-mode transition,
+        // after the cursor already passed those rows.
+        if drainsBackgroundCompletionsOnly || isUserPaused {
+            scanCursor = 0
+            pump()
+        }
+        defer { flushPendingWrites() }
         let deadline = Date().addingTimeInterval(25)
-        while items.contains(where: { item in
-            guard let prepared = item.checkpoint?.prepared else { return false }
-            return prepared.receipt != nil || (running[item.id] != nil && item.state.isWorking)
-        }) {
+        var confirming = Set<UUID>()
+        while !running.isEmpty {
+            // Keep waiting through the handoff from clearing the checkpoint
+            // to recording the completion ledger, even if the result is gone.
+            confirming.formIntersection(running.keys)
+            for id in running.keys where !confirming.contains(id) {
+                guard let index = index(of: id), let checkpoint = items[index].checkpoint else { continue }
+                if checkpoint.prepared?.receipt != nil || (checkpoint.isBackgroundTransfer && storedResult(id) != nil) {
+                    confirming.insert(id)
+                }
+            }
+            if confirming.isEmpty { return }
             if let reason = networkPauseReason ?? systemPauseReason {
                 DiagnosticEventLog.shared.record("queue", "Stopped waiting for upload confirmations: \(reason)")
                 return
@@ -1187,8 +1226,8 @@ final class UploadQueue: ObservableObject {
         guard haltReason == nil, networkPauseReason == nil, systemPauseReason == nil,
               rateLimitPauseReason == nil else { return }
         let limit = min(maxConcurrent, admissionMonitor?.decision.concurrencyLimit ?? maxConcurrent)
-        while running.count < limit, let index = nextStartableIndex() {
-            start(at: index)
+        while running.count < limit, let next = nextStartable() {
+            start(at: next.index, result: next.result)
         }
     }
 
@@ -1197,7 +1236,7 @@ final class UploadQueue: ObservableObject {
     /// back, so scanning from zero on every completion re-walked the entire
     /// finished prefix — the queue got slower the more of it had succeeded, and
     /// the cost landed on the main actor between every pair of uploads.
-    private func nextStartableIndex() -> Int? {
+    private func nextStartable() -> (index: Int, result: BackgroundFileUploadTransport.StoredResult?)? {
         while scanCursor < items.count {
             let item = items[scanCursor]
             if item.state == .queued {
@@ -1221,13 +1260,21 @@ final class UploadQueue: ObservableObject {
                     scanCursor += 1
                     continue
                 }
-                let ownsFile = item.checkpoint.map { FileManager.default.fileExists(atPath: $0.filePath) } ?? false
-                if drainsBackgroundCompletionsOnly || isUserPaused {
-                    if ownsFile && item.checkpoint?.isBackgroundTransfer == true { return scanCursor }
-                } else {
-                    if ownsFile { return scanCursor }
+                // A prepared upload URL alone is not evidence that a PUT
+                // finished (or even started). Delivery and Pause may consume
+                // real results only, even if the staged file still exists.
+                if let checkpoint = item.checkpoint {
+                    if checkpoint.prepared?.receipt != nil { return (scanCursor, nil) }
+                    if checkpoint.isBackgroundTransfer, let result = storedResult(item.id) {
+                        return (scanCursor, result)
+                    }
+                }
+                if !drainsBackgroundCompletionsOnly && !isUserPaused {
+                    if let checkpoint = item.checkpoint, FileManager.default.fileExists(atPath: checkpoint.filePath) {
+                        return (scanCursor, nil)
+                    }
                     if admissionMonitor?.reservePreparation(id: item.id,
-                        estimatedBytes: item.byteCount > 0 ? item.byteCount : nil) ?? true { return scanCursor }
+                        estimatedBytes: item.byteCount > 0 ? item.byteCount : nil) ?? true { return (scanCursor, nil) }
                 }
             }
             scanCursor += 1
@@ -1263,7 +1310,7 @@ final class UploadQueue: ObservableObject {
         }
     }
 
-    private func start(at index: Int) {
+    private func start(at index: Int, result: BackgroundFileUploadTransport.StoredResult?) {
         let id = items[index].id
         setState(.exporting, at: index)
         items[index].attempts += 1
@@ -1276,7 +1323,8 @@ final class UploadQueue: ObservableObject {
         }
         let source = items[index].source
         let checkpoint = items[index].checkpoint
-        let options = self.options
+        var options = self.options
+        options.restoredTransfer = result
         let worker = self.worker
         running[id] = Task { [weak self] in
             let outcome: Result<UploadOutcome, Error>
@@ -1291,7 +1339,15 @@ final class UploadQueue: ObservableObject {
     }
 
     private func apply(_ event: UploadEvent, to id: UUID) {
-        guard let index = index(of: id) else { return }
+        guard let index = index(of: id) else {
+            // A PhotoKit export can finish after an edit or account switch
+            // removed the row, before it ever had a checkpoint to clean.
+            if case .checkpoint(let late?) = event, late.temporary, late.prepared == nil,
+               let cleaner = checkpointCleaner {
+                Task { await cleaner(id, late) }
+            }
+            return
+        }
         switch event {
         case .described(let name, let byteCount):
             items[index].name = name; items[index].byteCount = byteCount
@@ -1323,7 +1379,11 @@ final class UploadQueue: ObservableObject {
             let settled: UploadItem.State = { if case .alreadyBackedUp = result { return .alreadyBackedUp } else { return .done } }()
             items[index].mediaKey = result.mediaKey
             setState(settled, at: index)
-            if let key = items[index].source.queueDeduplicationKey { completedSourceKeys.insert(key) }
+            if let key = items[index].source.queueDeduplicationKey,
+               completedSourceKeys.insert(key).inserted, Self.countsAsSource(key) {
+                completedSourceCount += 1
+                if key.hasPrefix("asset:") { albumProgressRevision &+= 1 }
+            }
             rateLimitDelay = Self.rateLimitBaseDelay
             items[index].checkpoint = nil
             if let key = items[index].source.queueDeduplicationKey {

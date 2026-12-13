@@ -18,7 +18,7 @@ struct PhotosBackupApp: App {
         let sharedConnector = AccountConnector(log: sharedLog)
         let stack = PhotosStack()
         let preferences = BackupPreferences()
-        let albums = PhotoAlbumStore()
+        let albums = PhotoAlbumStore(includeAllBurstFrames: preferences.selectionRules.includeAllBurstFrames)
         let network = NetworkPolicyMonitor()
         stack.queue.options.storageSaver = preferences.storageSaver
         stack.queue.options.useQuota = preferences.useQuota
@@ -102,7 +102,10 @@ struct PhotosBackupApp: App {
                     automaticBackup.livePhotoMotionPreferenceDidChange()
                 }
                 .onChange(of: preferences.backUpOriginals) { _ in automaticBackup.originalPreferenceDidChange() }
-                .onChange(of: preferences.selectionRules) { _ in automaticBackup.backupConfigurationDidChange() }
+                .onChange(of: preferences.selectionRules) { rules in
+                    albums.setIncludeAllBurstFrames(rules.includeAllBurstFrames)
+                    automaticBackup.backupConfigurationDidChange()
+                }
                 .onChange(of: preferences.admissionSettings) { _ in automaticBackup.admissionPreferencesDidChange() }
                 .onChange(of: preferences.backupNotifications) { _ in automaticBackup.refreshHealth() }
                 .onChange(of: preferences.concurrentUploads) { value in

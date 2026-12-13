@@ -120,10 +120,31 @@ final class MediaExportTests: XCTestCase {
         let second = try MediaExporter.adopt(source)
         XCTAssertNotEqual(staged.path, second.path)
 
+        // Simulate a relaunch with no retained checkpoint for either copy.
+        MediaExporter.releaseProtection(for: staged)
+        MediaExporter.releaseProtection(for: second)
         let exporter = MediaExporter()
         await exporter.purge()
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    }
+
+    func testCleanupDuringExportPreservesTheWritingDirectoryAndUncheckpointedCopy() async throws {
+        let writing = try MediaExporter.stage(named: "../IMG_1234.JPG")
+        let picked = try MediaExporter.adopt(scratch(Data([1, 2, 3]), named: "picked.jpg"))
+        defer {
+            MediaExporter.discardStagedFile(writing)
+            MediaExporter.discardStagedFile(picked)
+        }
+        XCTAssertEqual(writing.deletingLastPathComponent().deletingLastPathComponent(), MediaExporter.root)
+        XCTAssertEqual(writing.lastPathComponent, "IMG_1234.JPG")
+        // Neither worker has reported a queue checkpoint. Cleanup runs on
+        // a separate exporter as it does in Settings.
+        await MediaExporter().purge(excluding: [])
+        try Data([4, 5, 6]).write(to: writing)
+        XCTAssertEqual(try Data(contentsOf: picked), Data([1, 2, 3]))
+        await MediaExporter().purge(excluding: [])
+        XCTAssertEqual(try Data(contentsOf: writing), Data([4, 5, 6]))
     }
 
     func testDiscardRemovesAStagedItemAndItsDirectory() async throws {
@@ -140,6 +161,8 @@ final class MediaExportTests: XCTestCase {
         let source = try scratch(Data(repeating: 4, count: 32), named: "kept.jpg")
         let kept = try MediaExporter.adopt(source)
         let orphan = try MediaExporter.adopt(source)
+        MediaExporter.releaseProtection(for: kept)
+        MediaExporter.releaseProtection(for: orphan)
         let exporter = MediaExporter()
 
         await exporter.purge(excluding: [kept])

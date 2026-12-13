@@ -1,14 +1,20 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Import mode gives us a local copy, including downloads from file providers.
-/// The importer moves its contents into durable storage before queuing it.
+/// Files arrive as local copies. Folders must be opened in place so the app
+/// can show a preview before copying the selected media.
 struct FilePicker: UIViewControllerRepresentable {
+    enum Mode: String, Identifiable {
+        case files, folder
+        var id: String { rawValue }
+    }
+    let mode: Mode
     var onPicked: ([URL]) -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.image, .movie], asCopy: true)
-        picker.allowsMultipleSelection = true
+        let types: [UTType] = mode == .folder ? [.folder] : [.image, .movie]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: mode == .files)
+        picker.allowsMultipleSelection = mode == .files
         picker.delegate = context.coordinator
         return picker
     }

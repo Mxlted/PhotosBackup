@@ -17,6 +17,7 @@ final class PhotosStack {
         self.exporter = exporter
         self.queue = UploadQueue(worker: uploader.worker(), persistence: FileUploadQueuePersistence(),
                                  checkpointCleaner: uploader.checkpointCleaner(),
+                                 storedResult: BackgroundFileUploadTransport.shared.loadResult(for:),
                                  preparationMarkers: UserDefaultsPreparationMarkers())
         self.queue.onCredentialRejected = { [weak account] error in account?.report(error) }
     }
