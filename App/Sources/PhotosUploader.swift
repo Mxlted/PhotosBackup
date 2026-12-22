@@ -226,9 +226,22 @@ struct PhotosUploader {
                         level: .warning
                     )
                 }
+                if let refusal = error as? GPMCError, refusal.kind == .transferRejected {
+                    guard checkpoint.retriedAfterRejectedTransfer != true else {
+                        // Cleared so the item gets the same second chance
+                        // after the account has been connected again.
+                        checkpoint.retriedAfterRejectedTransfer = nil
+                        await emit(.checkpoint(checkpoint))
+                        throw GPMCError(kind: .credentialRejected,
+                                        message: "Google refused two file transfers in a row for this item. Connect the account again.",
+                                        status: refusal.status)
+                    }
+                    checkpoint.retriedAfterRejectedTransfer = true
+                }
                 await emit(.checkpoint(checkpoint))
                 throw error
             }
+            checkpoint.retriedAfterRejectedTransfer = nil
             checkpoint.prepared = completed
             await emit(.checkpoint(checkpoint))
 

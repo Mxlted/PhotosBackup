@@ -531,8 +531,9 @@ final class AutomaticBackupCoordinator: ObservableObject {
             ? queue.reverify(scan.sources, limit: limit).outcome
             : queue.enqueueReportingLimit(scan.sources, skippingExisting: true, limit: limit)
         if queue.persistenceWarning == nil {
-            let committed = libraryChanges.commit(scan, advanceToken: !outcome.reachedLimit)
-            complete = committed && !outcome.reachedLimit && scan.coverage != nil
+            let committed = await libraryChanges.commit(scan, advanceToken: !outcome.reachedLimit)
+            // The selection can change while the scan is being recorded.
+            complete = committed && scope == selectedScope && !outcome.reachedLimit && scan.coverage != nil
                 && scan.coverage?.unavailableMetadataCount == 0
         }
         return (!scan.sources.isEmpty, outcome, released)

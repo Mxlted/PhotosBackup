@@ -52,6 +52,11 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
     }
 
     private let url: URL
+    /// What `url` holds, kept after the first successful read. One scan needs
+    /// it three times, and decoding it covers every asset in the library.
+    private var stored: StoredState?
+    /// The newest commit, so that overlapping scans record their results in order.
+    private var lastCommit: Task<Bool, Never>?
 
     init(url: URL? = nil, observesLibraryChanges: Bool = true) {
         self.observesLibraryChanges = observesLibraryChanges
@@ -172,8 +177,21 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
     /// Revisions may advance after stale completions have been durably removed.
     /// Only advance history when all sources have durable queue handles. Keeping
     /// the earlier token on a bounded batch finds the rest on the next window.
+    ///
+    /// Encoding every asset in a large library takes long enough to drop
+    /// frames, so that and the write happen away from the main actor.
     @discardableResult
-    func commit(_ scan: Scan, advanceToken: Bool = true) -> Bool {
+    func commit(_ scan: Scan, advanceToken: Bool = true) async -> Bool {
+        let earlier = lastCommit
+        let commit = Task {
+            _ = await earlier?.value
+            return await self.write(scan, advanceToken: advanceToken)
+        }
+        lastCommit = commit
+        return await commit.value
+    }
+
+    private func write(_ scan: Scan, advanceToken: Bool) async -> Bool {
         guard let state = scan.nextState else { return false }
         guard scan.scope == nil || scan.scope?.libraryRevision == libraryRevision else { return false }
         do {
@@ -185,15 +203,21 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
             let committed = StoredState(context: state.context, token: token, revisions: state.revisions,
                                         manifest: manifest, scope: state.scope,
                                         coverageIsCurrent: advanceToken && state.coverageIsCurrent == true)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try JSONEncoder().encode(committed).write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: url.path
-            )
+            let url = self.url
+            let revision = libraryRevision
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                        withIntermediateDirectories: true)
+                try JSONEncoder().encode(committed).write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: url.path
+                )
+            }.value
+            stored = committed
             latestManifest = committed.manifest
-            coverageTrusted = committed.coverageIsCurrent == true
+            // The library may have changed again during the write.
+            coverageTrusted = committed.coverageIsCurrent == true && revision == libraryRevision
             return true
         } catch {
             // Keeping the prior token causes harmless re-enqueue attempts; the
@@ -209,12 +233,16 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
 
     func reset() {
         try? FileManager.default.removeItem(at: url)
+        stored = nil
         latestManifest = nil
         coverageTrusted = false
     }
 
+    /// A failed read is not remembered: before the first unlock after a
+    /// restart the file exists but cannot be opened yet.
     private func load() -> StoredState? {
-        try? JSONDecoder().decode(StoredState.self, from: Data(contentsOf: url))
+        if stored == nil { stored = try? JSONDecoder().decode(StoredState.self, from: Data(contentsOf: url)) }
+        return stored
     }
 
 }

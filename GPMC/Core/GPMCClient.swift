@@ -61,6 +61,7 @@ struct GPMCError: LocalizedError, Equatable {
         case server(Int)          // Non-2xx from Google.
         case malformed            // A response we could not make sense of.
         case invalidUploadReceipt // Restart preflight/PUT; never replay this receipt.
+        case transferRejected     // The file PUT's token was refused; the credential itself may be fine.
         case storageFull          // Google says the account has no room left.
         case pairedPhotoMissing   // A Live Photo's motion arrived before its photo is in the account.
     }
@@ -92,7 +93,7 @@ struct GPMCError: LocalizedError, Equatable {
     /// True when trying again may succeed without the user doing anything.
     var isRetryable: Bool {
         switch kind {
-        case .transport, .invalidUploadReceipt, .pairedPhotoMissing: return true
+        case .transport, .invalidUploadReceipt, .transferRejected, .pairedPhotoMissing: return true
         case .server(let code): return code == 408 || code == 429 || code >= 500
         case .credentialRejected, .tokenBound, .malformed, .storageFull: return false
         }
@@ -262,6 +263,11 @@ actor GPMCClient {
     private let fileUploadTransport: any FileUploadTransport
     private var token = ""
     private var expiry = Date.distantPast
+    /// The one token request in flight, shared by every caller that needs a
+    /// token while it runs. The id tells a request that was abandoned and
+    /// replaced from the current one.
+    private var refresh: (id: UUID, task: Task<Void, Never>)?
+    private var refreshWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private let userAgent = "com.google.android.apps.photos/49029607 (Linux; U; Android 9; en_US; Pixel XL; Build/PQ2A.190205.001; Cronet/127.0.6510.5) (gzip)"
     init(authData: String,
          session: URLSession? = nil,
@@ -291,11 +297,18 @@ actor GPMCClient {
 
     private func checked(_ data: Data, _ response: URLResponse, operation: String = "request") throws -> (Data, HTTPURLResponse) {
         guard let http = response as? HTTPURLResponse else { throw GPMCError(message: "Invalid server response.") }
-        if http.statusCode == 401 || http.statusCode == 403 {
-            throw GPMCError(kind: .credentialRejected, message: "Google rejected the stored credential (HTTP \(http.statusCode)). Connect the account again.")
-        }
         guard (200..<300).contains(http.statusCode) else {
+            // A 401 or 403 normally means the credential, but Google also
+            // answers 403 for a full account, so its own code comes first.
             let status = GoogleStatus(data)
+            if Self.refusesAuthorization(http.statusCode), status?.kind(httpStatus: http.statusCode) != .storageFull {
+                // The authentication endpoint answers in token fields, which
+                // must never reach a message that is shown and logged.
+                throw GPMCError(kind: .credentialRejected,
+                                message: "Google rejected the stored credential (HTTP \(http.statusCode)). Connect the account again."
+                                    + (operation == Self.authenticationOperation ? "" : Self.explanation(data)),
+                                status: status)
+            }
             let detail = Self.explanation(data)
             switch status?.kind(httpStatus: http.statusCode) {
             case .storageFull:
@@ -314,6 +327,8 @@ actor GPMCClient {
         }
         return (data, http)
     }
+    private static let authenticationOperation = "authentication"
+    private static func refusesAuthorization(_ httpStatus: Int) -> Bool { httpStatus == 401 || httpStatus == 403 }
     /// Google's error bodies are the only thing that says *why* a request was
     /// rejected. Prefer the status message, fall back to a printable body, and
     /// keep the hex prefix for anything else — a truncated or unknown binary
@@ -346,7 +361,65 @@ actor GPMCClient {
             throw GPMCError(kind: .transport, message: "Could not reach Google: \(GPMCError.describeTransport(error))")
         }
     }
+    /// Get a new token, joining the request already in flight if there is one.
+    /// Up to ten uploads notice an expired token at the same moment, and each
+    /// used to ask Google for its own.
+    ///
+    /// A cancelled caller leaves at once without disturbing the others. The
+    /// request itself is cancelled when nobody is left waiting, so losing an
+    /// allowed connection still stops it.
     func authenticate() async throws {
+        let waiter = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                refreshWaiters[waiter] = continuation
+                if refresh == nil { startRefresh() }
+            }
+        } onCancel: {
+            Task { await self.leaveRefresh(waiter) }
+        }
+    }
+
+    private func startRefresh() {
+        let id = UUID()
+        refresh = (id, Task {
+            let result: Result<(token: String, expiry: Date), Error>
+            do { result = .success(try await self.requestToken()) } catch { result = .failure(error) }
+            self.finishRefresh(id, result)
+        })
+    }
+
+    private func finishRefresh(_ id: UUID, _ result: Result<(token: String, expiry: Date), Error>) {
+        guard refresh?.id == id else { return }
+        refresh = nil
+        if case .success(let issued) = result { token = issued.token; expiry = issued.expiry }
+        let waiters = refreshWaiters.values
+        refreshWaiters = [:]
+        for waiter in waiters { waiter.resume(with: result.map { _ in () }) }
+    }
+
+    private func leaveRefresh(_ waiter: UUID) {
+        guard let continuation = refreshWaiters.removeValue(forKey: waiter) else { return }
+        continuation.resume(throwing: CancellationError())
+        guard refreshWaiters.isEmpty else { return }
+        refresh?.task.cancel()
+        refresh = nil
+    }
+
+    /// The token to send now, refreshed first when it is about to expire.
+    private func currentToken() async throws -> String {
+        if expiry <= Date().addingTimeInterval(30) { try await authenticate() }
+        return token
+    }
+
+    /// Google refused `refused`. A slower request can report that after another
+    /// one already replaced the token, and the replacement must survive it.
+    private func discardToken(_ refused: String) {
+        if token == refused { expiry = .distantPast }
+    }
+
+    private func requestToken() async throws -> (token: String, expiry: Date) {
         var request = URLRequest(url: URL(string: "https://android.googleapis.com/auth")!); request.httpMethod = "POST"
         request.httpBody = auth.body; request.timeoutInterval = 60
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -367,9 +440,9 @@ actor GPMCClient {
         if let code = fields["Error"], !code.isEmpty {
             throw GPMCError(kind: .credentialRejected, message: "Google rejected the stored credential (\(code)). Connect the account again.")
         }
-        _ = try checked(data, response, operation: "authentication")
+        _ = try checked(data, response, operation: Self.authenticationOperation)
         guard let value = fields["Auth"], !value.isEmpty else { throw GPMCError(kind: .credentialRejected, message: "Google did not issue a token. Connect the account again.") }
-        token = value; expiry = Date(timeIntervalSince1970: Double(fields["Expiry"] ?? "") ?? Date().addingTimeInterval(300).timeIntervalSince1970)
+        return (value, Date(timeIntervalSince1970: Double(fields["Expiry"] ?? "") ?? Date().addingTimeInterval(300).timeIntervalSince1970))
     }
 
     /// Read-only credential check: authenticate, then run a dummy hash lookup
@@ -382,7 +455,7 @@ actor GPMCClient {
         _ = try await rpc(Self.hashCheckMethod, body: check)
     }
     private func request(_ url: URL, method: String = "POST", body: Data? = nil, headers: [String: String] = [:], operation: String = "request", allowReauth: Bool = true) async throws -> (Data, HTTPURLResponse) {
-        if expiry <= Date().addingTimeInterval(30) { try await authenticate() }
+        let token = try await currentToken()
         var request = URLRequest(url: url); request.httpMethod = method; request.timeoutInterval = 120
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -395,8 +468,9 @@ actor GPMCClient {
         // calls. A token revoked elsewhere dies mid-session, so spend one forced
         // refresh on the small replayable data request. File PUTs bypass this
         // helper and retain their own upload ID.
-        if allowReauth, let http = result.1 as? HTTPURLResponse, http.statusCode == 401 || http.statusCode == 403 {
-            expiry = .distantPast
+        if allowReauth, let http = result.1 as? HTTPURLResponse, Self.refusesAuthorization(http.statusCode),
+           GoogleStatus(result.0)?.kind(httpStatus: http.statusCode) != .storageFull {
+            discardToken(token)
             return try await self.request(url, method: method, body: body, headers: headers, operation: operation, allowReauth: false)
         }
         return try checked(result.0, result.1, operation: operation)
@@ -541,7 +615,7 @@ actor GPMCClient {
             try Self.validateReceipt(receipt)
             return prepared
         }
-        if expiry <= Date().addingTimeInterval(30) { try await authenticate() }
+        let token = try await currentToken()
         var request = URLRequest(url: prepared.uploadURL)
         request.httpMethod = "PUT"
         request.timeoutInterval = 7 * 24 * 60 * 60
@@ -556,12 +630,29 @@ actor GPMCClient {
         let result = try await transport.upload(request, fromFile: file, transferID: transferID) { sent, expected in
             phase(.sending(sent: sent, total: expected > 0 ? expected : total))
         }
-        return try completedTransfer(prepared, result: result)
+        do {
+            return try completedTransfer(prepared, result: result)
+        } catch let error as GPMCError where error.kind == .transferRejected {
+            discardToken(token)
+            throw error
+        }
     }
 
     /// Live and restored PUT responses must pass exactly the same checks.
+    ///
+    /// A PUT can wait for days in iOS's background session carrying a token
+    /// that lives for about an hour, and it cannot be re-sent here the way
+    /// `request` replays an RPC. A refusal therefore says the transfer has to
+    /// be repeated, not that the account is dead. The worker repeats it once.
     func completedTransfer(_ prepared: PreparedUpload, result: FileUploadResult) throws -> PreparedUpload {
-        let (receipt, _) = try checked(result.data, result.response, operation: "file transfer")
+        let receipt: Data
+        do {
+            receipt = try checked(result.data, result.response, operation: "file transfer").0
+        } catch let error as GPMCError where error.kind == .credentialRejected {
+            throw GPMCError(kind: .transferRejected,
+                            message: "Google refused this file transfer (HTTP \(result.response.statusCode))."
+                                + Self.explanation(result.data), status: error.status)
+        }
         try Self.validateReceipt(receipt)
         var completed = prepared
         completed.receipt = receipt

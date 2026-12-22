@@ -949,6 +949,77 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(script.calls, 1)
     }
 
+    /// Cancelling cannot recall an upload whose last response already arrived.
+    /// Stop used to leave its "drop cancelled rows" state behind in that case.
+    func testStoppingAnUploadThatStillSucceedsDoesNotChangeLaterCancels() async {
+        let gate = SleepGate()
+        let queue = UploadQueue(worker: { _, source, _, _, _ in
+            if source == .asset(localIdentifier: "first") {
+                await gate.sleep(1)
+                return .uploaded(mediaKey: "KEY")
+            }
+            while true { try await Task.sleep(nanoseconds: 2_000_000) }
+        }, maxConcurrent: 1)
+        queue.enqueue([.asset(localIdentifier: "first")])
+        await settle(queue) { !gate.requested.isEmpty }
+        queue.cancelAll()
+        gate.open()
+        await settle(queue) { queue.runningCount == 0 }
+        XCTAssertEqual(queue.items.map(\.state), [.done])
+
+        let second = MediaSource.asset(localIdentifier: "second")
+        let id = queue.enqueue([second])[0]
+        queue.cancel(id)
+        await settle(queue) { queue.runningCount == 0 }
+        XCTAssertEqual(queue.items.first { $0.id == id }?.state, .cancelled)
+        XCTAssertTrue(queue.enqueue([second], skippingExisting: true).isEmpty,
+                      "a scan must not bring back a photo the user cancelled")
+        assertAggregatesMatchRows(queue)
+    }
+
+    func testACancelMadeWhileAStopIsStillSettlingKeepsItsMarker() async {
+        let gate = SleepGate()
+        let queue = UploadQueue(worker: { _, source, _, _, _ in
+            if source == .asset(localIdentifier: "first") { await gate.sleep(1); throw CancellationError() }
+            while true { try await Task.sleep(nanoseconds: 2_000_000) }
+        }, maxConcurrent: 2)
+        queue.enqueue([.asset(localIdentifier: "first")])
+        await settle(queue) { !gate.requested.isEmpty }
+        queue.cancelAll()
+        let id = queue.enqueue([.asset(localIdentifier: "second")])[0]
+        queue.cancel(id)
+        await settle(queue) { queue.runningCount == 1 }
+        gate.open()
+        await settle(queue) { queue.runningCount == 0 }
+        XCTAssertEqual(queue.items.map(\.id), [id])
+        XCTAssertEqual(queue.items.first?.state, .cancelled)
+    }
+
+    func testInterruptionsByTheAppDoNotUseUpAttempts() async {
+        let blip = GPMCError(kind: .transport, message: "blip")
+        let script = WorkerScript([.block, .block, .block, .fail(blip)])
+        let queue = makeQueue(script, maxConcurrent: 1)
+        queue.enqueue(oneSource)
+        for run in 1...3 {
+            await settle(queue) { script.calls == run && queue.items[0].state == .uploading(fraction: 0.5) }
+            queue.setNetworkAccess(allowed: false)
+            await settle(queue) { queue.runningCount == 0 }
+            XCTAssertEqual(queue.items[0].attempts, 0)
+            queue.setNetworkAccess(allowed: true)
+        }
+        await settle(queue) { queue.isIdle }
+        XCTAssertEqual(queue.items[0].state, .done, "one real failure still leaves two attempts")
+        XCTAssertEqual(queue.items[0].attempts, 2)
+    }
+
+    func testARefusedCredentialDoesNotUseUpAnAttempt() async {
+        let script = WorkerScript([.fail(GPMCError(kind: .credentialRejected, message: "Connect again."))])
+        let queue = makeQueue(script, maxConcurrent: 1)
+        queue.enqueue(oneSource)
+        await settle(queue) { queue.haltReason != nil }
+        XCTAssertEqual(queue.items[0].attempts, 0)
+    }
+
     func testRetryResetsTheAttemptCount() async {
         let error = GPMCError(kind: .malformed, message: "nope")
         let script = WorkerScript([.fail(error)], fallback: .succeed(.uploaded(mediaKey: "ABC")))

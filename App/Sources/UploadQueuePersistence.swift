@@ -45,6 +45,9 @@ struct UploadCheckpoint: Codable, Equatable, Sendable {
     /// A second identical rejection is not the receipt, so the item fails
     /// instead of re-uploading its bytes for every remaining attempt.
     var retriedAfterInvalidReceipt: Bool? = nil
+    /// Set once a refused file transfer has been repeated with a new token. A
+    /// second refusal is about the account, not the age of the token.
+    var retriedAfterRejectedTransfer: Bool? = nil
     /// For a Live Photo motion: SHA-1 of the still it is committed onto.
     var pairedStillHash: Data? = nil
 
@@ -196,6 +199,9 @@ protocol UploadQueuePersisting {
     func load() throws -> UploadQueueSnapshot?
     func save(_ snapshot: UploadQueueSnapshot) throws
     var storesCompletionLedgerSeparately: Bool { get }
+    /// `save` in a form that may run away from the main actor, or nil when the
+    /// store has to be written from there. The queue never runs two at once.
+    var backgroundSave: (@Sendable (UploadQueueSnapshot) throws -> Void)? { get }
     func loadCompletedSourceKeys(for accountIdentifier: String) throws -> [String]
     func recordCompletedSourceKey(_ key: String, for accountIdentifier: String) throws
     func recordCompletedSourceKeys(_ keys: [String], for accountIdentifier: String) throws
@@ -204,6 +210,7 @@ protocol UploadQueuePersisting {
 
 extension UploadQueuePersisting {
     var storesCompletionLedgerSeparately: Bool { false }
+    var backgroundSave: (@Sendable (UploadQueueSnapshot) throws -> Void)? { nil }
     func loadCompletedSourceKeys(for accountIdentifier: String) throws -> [String] {
         guard let snapshot = try load(), snapshot.accountIdentifier == accountIdentifier else { return [] }
         return snapshot.completedSourceKeys
@@ -236,6 +243,7 @@ struct FileUploadQueuePersistence: UploadQueuePersisting {
     }
 
     var storesCompletionLedgerSeparately: Bool { true }
+    var backgroundSave: (@Sendable (UploadQueueSnapshot) throws -> Void)? { { try save($0) } }
 
     func load() throws -> UploadQueueSnapshot? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }

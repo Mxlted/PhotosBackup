@@ -224,6 +224,10 @@ final class UploadQueue: ObservableObject {
     private var running: [UUID: Task<Void, Never>] = [:]
     private var userCancelled: Set<UUID> = []
     private var requeueCancelled: Set<UUID> = []
+    /// Running rows a `cancelAll` stopped, which are dropped when they settle
+    /// instead of persisted as durable "skip this source" markers. Kept per row
+    /// so a Stop can never change what a later single-row cancel means.
+    private var stoppedInFlight: Set<UUID> = []
     private var accountIdentifier: String?
     /// The durable per-account set of sources known to be backed up. Published
     /// because the dashboard's "Backed up" metric is derived from its count.
@@ -246,12 +250,20 @@ final class UploadQueue: ObservableObject {
     private var completionLedgerOverrides: [String: [String]] = [:]
     /// Same reasoning as `isUserPaused`: this narrows what `pump` may start.
     private var drainsBackgroundCompletionsOnly = false { didSet { scanCursor = 0 } }
-    /// Set while a `cancelAll` is settling, so the rows it cancels are dropped
-    /// instead of persisted as durable "skip this source" markers.
-    private var discardsCancelledRows = false
     private var persistScheduled = false
     private var persistTask: Task<Void, Never>?
     private var lastPersistAt = Date.distantPast
+    /// Every snapshot write goes through this queue, so an immediate write
+    /// from the main actor always lands after one already on its way.
+    private let saveQueue = DispatchQueue(label: "PhotosBackup.UploadQueue.save", qos: .userInitiated)
+    /// Callers waiting for the next snapshot to reach disk. One write covers
+    /// everyone who was waiting when it was built.
+    private var saveWaiters: [CheckedContinuation<Void, Never>] = []
+    private var backgroundSaveRequested = false
+    private var isSavingInBackground = false
+    /// Counts snapshots, so a background write that an immediate one overtook
+    /// does not report its older result over the newer.
+    private var saveGeneration = 0
     static let persistMinInterval: TimeInterval = 1
     /// See `PreparationMarkerStoring`. Nil where the guard is not exercised.
     private let preparationMarkers: PreparationMarkerStoring?
@@ -464,6 +476,13 @@ final class UploadQueue: ObservableObject {
     func enqueueReportingLimit(_ sources: [MediaSource],
                                skippingExisting: Bool = false,
                                limit: Int? = nil) -> EnqueueOutcome {
+        enqueue(sources, skippingExisting: skippingExisting, limit: limit) { persistNow() }
+    }
+
+    /// `save` is how the new rows reach disk: at once for a command that
+    /// reports back, in the background for rows an upload adds as it finishes.
+    private func enqueue(_ sources: [MediaSource], skippingExisting: Bool, limit: Int?,
+                         save: () -> Void) -> EnqueueOutcome {
         var reachedLimit = false
         var accepted: [UploadItem] = []
         // A failed row is already the durable retry handle for its source, and
@@ -501,7 +520,7 @@ final class UploadQueue: ObservableObject {
         backupSession?.itemIDs.formUnion(consideredIDs)
         appendRows(accepted)
         if !accepted.isEmpty || previousMemberCount != backupSession?.itemIDs.count || persistenceWarning != nil {
-            persistNow()
+            save()
         }
         pump()
         if !accepted.isEmpty {
@@ -545,15 +564,14 @@ final class UploadQueue: ObservableObject {
         discoveryFailed = true
         backupSession?.wasStopped = true
         isUserPaused = false
-        var cancelledInFlight = false
         for index in items.indices where !items[index].state.isFinished {
             let id = items[index].id
             if let task = running[id] {
                 // Settles in `finish`, which drops the row rather than keeping
-                // it, because `discardsCancelledRows` is set below.
+                // it, because it is in `stoppedInFlight`.
                 userCancelled.insert(id)
+                stoppedInFlight.insert(id)
                 task.cancel()
-                cancelledInFlight = true
             } else {
                 userCancelled.remove(id)
                 requeueCancelled.remove(id)
@@ -561,9 +579,6 @@ final class UploadQueue: ObservableObject {
                 cleanCheckpoint(for: index, discardingSource: true)
             }
         }
-        // Only meaningful while in-flight rows are still settling; leaving it
-        // set would silently discard the next single-row cancel as well.
-        discardsCancelledRows = cancelledInFlight
         let before = items.count
         items.removeAll { $0.state == .cancelled }
         let removed = before - items.count
@@ -572,7 +587,7 @@ final class UploadQueue: ObservableObject {
         DiagnosticEventLog.shared.record(
             "queue",
             "Stop Backup cleared \(removed) unfinished item\(removed == 1 ? "" : "s")"
-                + (cancelledInFlight ? "; uploads in progress are being cancelled" : "")
+                + (!stoppedInFlight.isEmpty ? "; uploads in progress are being cancelled" : "")
         )
     }
 
@@ -756,7 +771,8 @@ final class UploadQueue: ObservableObject {
         rebuildDerivedState()
         if let accountIdentifier, let persistence {
             do {
-                try persistence.removeCompletedSourceKeys(keys, for: accountIdentifier)
+                // This reads and rewrites the snapshot file too.
+                try saveQueue.sync { try persistence.removeCompletedSourceKeys(keys, for: accountIdentifier) }
                 if completionLedgerHealthy { persistenceWarning = nil }
             } catch {
                 completionLedgerHealthy = false
@@ -844,6 +860,10 @@ final class UploadQueue: ObservableObject {
             for index in items.indices { cleanCheckpoint(for: index, discardingSource: true) }
             for task in running.values { task.cancel() }
         }
+        // These rows are gone, so nothing about how they settle matters now.
+        userCancelled = []
+        requeueCancelled = []
+        stoppedInFlight = []
         discoveryOwners.removeAll()
         scopedDiscoveryOwners.removeAll()
         completedScopeInBatch = false
@@ -972,7 +992,7 @@ final class UploadQueue: ObservableObject {
     /// Write any coalesced snapshot immediately. Called when the app is about
     /// to be suspended, where the next main-actor turn may never come.
     func flushPendingWrites() {
-        guard persistScheduled else { return }
+        guard persistScheduled || backgroundSaveRequested || isSavingInBackground || !saveWaiters.isEmpty else { return }
         persistNow()
     }
 
@@ -1200,11 +1220,18 @@ final class UploadQueue: ObservableObject {
     private func updatedBackupSession(durable: Bool = true) -> BackupSession? {
         guard var session = backupSession else { return nil }
         guard !durable || !session.outcome.isComplete || activeCount > 0 || isDiscovering else { return session }
-        let members = items.filter { session.itemIDs.contains($0.id) }
-        let failed = Set(members.filter { if case .failed = $0.state { return true }; return false }.map(sessionAssetKey))
-        let deferred = Set(members.filter { $0.state == .waitingForICloud }.map(sessionAssetKey))
-        let cancelled = Set(members.filter { $0.state == .cancelled }.map(sessionAssetKey))
-        session.evaluate(discovering: isDiscovering, pending: members.filter { !$0.state.isFinished }.count, failed: failed, deferred: deferred,
+        var pending = 0
+        var failed: Set<String> = [], deferred: Set<String> = [], cancelled: Set<String> = []
+        for item in items where session.itemIDs.contains(item.id) {
+            if !item.state.isFinished { pending += 1 }
+            switch item.state {
+            case .failed: failed.insert(sessionAssetKey(item))
+            case .waitingForICloud: deferred.insert(sessionAssetKey(item))
+            case .cancelled: cancelled.insert(sessionAssetKey(item))
+            default: break
+            }
+        }
+        session.evaluate(discovering: isDiscovering, pending: pending, failed: failed, deferred: deferred,
                          cancelled: cancelled, paused: pauseReason != nil, halted: haltReason != nil,
                          durable: durable, now: Date())
         return session
@@ -1330,12 +1357,19 @@ final class UploadQueue: ObservableObject {
             let outcome: Result<UploadOutcome, Error>
             do {
                 outcome = .success(try await worker(id, source, checkpoint, options) { [weak self] event in
-                    await self?.apply(event, to: id)
+                    await self?.receive(event, for: id)
                 })
             }
             catch { outcome = .failure(error) }
             self?.finish(id, outcome)
         }
+    }
+
+    private func receive(_ event: UploadEvent, for id: UUID) async {
+        apply(event, to: id)
+        // The durable hand-off to the background transfer: a checkpoint must be
+        // on disk before the worker proceeds, not on the next turn.
+        if case .checkpoint = event, index(of: id) != nil { await persistAndWait() }
     }
 
     private func apply(_ event: UploadEvent, to id: UUID) {
@@ -1359,9 +1393,6 @@ final class UploadQueue: ObservableObject {
             items[index].checkpoint = checkpoint
             if checkpoint != nil { admissionMonitor?.releaseReservation(id: id) }
             if checkpoint?.prepared != nil { clearPreparationMarker(id) }
-            // The durable hand-off to the background transfer: this must be on
-            // disk before the worker proceeds, not on the next turn.
-            persistNow()
         }
     }
 
@@ -1369,6 +1400,12 @@ final class UploadQueue: ObservableObject {
         running[id] = nil
         admissionMonitor?.releaseReservation(id: id)
         clearPreparationMarker(id)
+        // Taken for every outcome, not only a failure. An upload can succeed
+        // in the moment it is cancelled, and a claim left behind then outlives
+        // the run it was about.
+        let wasCancelledByUser = userCancelled.remove(id) != nil
+        let wasInterruptedByApp = requeueCancelled.remove(id) != nil
+        let wasStopped = stoppedInFlight.remove(id) != nil
         defer {
             if let index = index(of: id) { wakeDependentMotion(for: items[index].source) }
             refreshBackupSession(); pump()
@@ -1400,27 +1437,32 @@ final class UploadQueue: ObservableObject {
             persist()
             cleanCheckpoint(for: index, discardingSource: true)
             if let followUps = followUpSources?(items[index].source), !followUps.isEmpty {
-                enqueue(followUps, skippingExisting: true)
+                _ = enqueue(followUps, skippingExisting: true, limit: nil) { requestBackgroundSave() }
             }
         case .failure(let error):
             // What the row was doing when it failed, before any of the
             // branches below overwrite it.
             let stage = items[index].state
-            if userCancelled.remove(id) != nil {
-                requeueCancelled.remove(id)
+            if wasCancelledByUser {
                 setState(.cancelled, at: index)
-                cleanCheckpoint(for: index, discardingSource: discardsCancelledRows)
-                if discardsCancelledRows {
+                cleanCheckpoint(for: index, discardingSource: wasStopped)
+                if wasStopped {
                     items.remove(at: index)
                     rebuildDerivedState()
-                    if userCancelled.isEmpty { discardsCancelledRows = false }
                 }
                 persist()
                 return
             }
             // Policy, credential and background-expiration pauses all cancel
-            // in-flight work for requeue. A later pump restarts it unchanged.
-            if requeueCancelled.remove(id) != nil { setState(.queued, at: index); persist(); return }
+            // in-flight work for requeue. A later pump restarts it unchanged,
+            // including the attempt: the item did nothing wrong, and a few
+            // dropped connections must not leave its first real error final.
+            if wasInterruptedByApp {
+                refundAttempt(at: index)
+                setState(.queued, at: index)
+                persist()
+                return
+            }
             if error is CancellationError {
                 // Nothing the user did: `cancel` and the requeue paths above
                 // both claim their rows before this, so reaching here means the
@@ -1445,7 +1487,7 @@ final class UploadQueue: ObservableObject {
                 return
             }
             if error as? MediaExporter.Failure == .iCloudDownloadRequired {
-                items[index].attempts = max(0, items[index].attempts - 1)
+                refundAttempt(at: index)
                 setState(.waitingForICloud, at: index)
                 persist()
                 DiagnosticEventLog.shared.record(
@@ -1483,6 +1525,7 @@ final class UploadQueue: ObservableObject {
             // picks up where it left off when the user resumes.
             if let gpmc, gpmc.kind == .credentialRejected || gpmc.kind == .tokenBound
                 || gpmc.kind == .storageFull {
+                refundAttempt(at: index)
                 setState(.queued, at: index)
                 persist()
                 halt(gpmc)
@@ -1491,7 +1534,7 @@ final class UploadQueue: ObservableObject {
             if case .server(429)? = gpmc?.kind {
                 // Google's limit, not this row's fault: give the attempt back
                 // and requeue the row behind the pause.
-                items[index].attempts = max(0, items[index].attempts - 1)
+                refundAttempt(at: index)
                 setState(.queued, at: index)
                 persist()
                 pauseForRateLimit(reason)
@@ -1517,6 +1560,12 @@ final class UploadQueue: ObservableObject {
                 persist()
             }
         }
+    }
+
+    /// `start` counts every run. Give one back when what ended it was not the
+    /// item's own failure.
+    private func refundAttempt(at index: Int) {
+        items[index].attempts = max(0, items[index].attempts - 1)
     }
 
     private func halt(_ error: GPMCError) {
@@ -1640,20 +1689,100 @@ final class UploadQueue: ObservableObject {
                 catch { return }
             }
             guard !Task.isCancelled, let self, self.persistScheduled else { return }
-            self.persistNow()
+            self.requestBackgroundSave()
         }
     }
 
-    /// Write immediately. Used where a later flush would be too late: the
-    /// checkpoint hand-off before a background PUT starts, and anything that
-    /// runs as the process is about to be suspended.
-    private func persistNow() {
+    /// Return once everything changed so far is on disk, without holding the
+    /// main actor for the write. Encoding a library-sized queue takes long
+    /// enough to drop frames, and every upload passes several checkpoints.
+    private func persistAndWait() async {
+        guard canSaveInBackground else { persistNow(); return }
+        await withCheckedContinuation { continuation in
+            saveWaiters.append(continuation)
+            requestBackgroundSave()
+        }
+    }
+
+    private var canSaveInBackground: Bool {
+        accountIdentifier != nil && completionLedgerHealthy && persistence?.backgroundSave != nil
+    }
+
+    /// Start writing on the next main-actor turn, or straight after the write
+    /// already running. Requests that arrive meanwhile share one snapshot.
+    private func requestBackgroundSave() {
+        guard canSaveInBackground else { persistNow(); return }
+        backgroundSaveRequested = true
+        guard !isSavingInBackground else { return }
+        isSavingInBackground = true
+        Task {
+            while backgroundSaveRequested { await saveOnceInBackground() }
+            isSavingInBackground = false
+        }
+    }
+
+    private func saveOnceInBackground() async {
+        let session = updatedBackupSession(durable: completionLedgerHealthy)
+        // A settled session triggers notifications once it is published, and
+        // is only published once it is saved. Keep that as one step.
+        guard canSaveInBackground, session?.outcome.isComplete != true,
+              let accountIdentifier, let persistence, let save = persistence.backgroundSave
+        else { persistNow(); return }
+        let waiters = beginSave()
+        let generation = saveGeneration
+        publishSession(session)
+        let snapshot = makeSnapshot(for: accountIdentifier, session: session, persistence: persistence)
+        let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+            saveQueue.async { continuation.resume(returning: Result { try save(snapshot) }) }
+        }
+        if generation == saveGeneration { finishSave(result) }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Whatever was scheduled or requested is covered by the snapshot about to
+    /// be built. Returns the callers to resume once it has been written.
+    private func beginSave() -> [CheckedContinuation<Void, Never>] {
         persistTask?.cancel()
         persistTask = nil
         persistScheduled = false
+        backgroundSaveRequested = false
+        saveGeneration += 1
         lastPersistAt = Date()
+        defer { saveWaiters = [] }
+        return saveWaiters
+    }
+
+    private func finishSave(_ result: Result<Void, Error>) {
+        switch result {
+        case .success:
+            if completionLedgerHealthy { persistenceWarning = nil }
+        case .failure(let error):
+            publishSession(updatedBackupSession(durable: false))
+            persistenceWarning = "Upload progress could not be saved: \(error.localizedDescription)"
+            DiagnosticEventLog.shared.record(
+                "persistence",
+                "Queue save failed: \(error.localizedDescription)",
+                level: .error
+            )
+        }
+    }
+
+    /// Write before returning. Used where a later flush would be too late:
+    /// commands that report their result, and anything that runs as the process
+    /// is about to be suspended.
+    private func persistNow() {
+        let waiters = beginSave()
+        defer { for waiter in waiters { waiter.resume() } }
         let candidateSession = updatedBackupSession(durable: completionLedgerHealthy)
         guard let accountIdentifier, let persistence else { publishSession(candidateSession); return }
+        let snapshot = makeSnapshot(for: accountIdentifier, session: candidateSession, persistence: persistence)
+        let result = saveQueue.sync { Result { try persistence.save(snapshot) } }
+        finishSave(result)
+        if case .success = result { publishSession(candidateSession) }
+    }
+
+    private func makeSnapshot(for accountIdentifier: String, session: BackupSession?,
+                              persistence: UploadQueuePersisting) -> UploadQueueSnapshot {
         let storedItems = items.compactMap { item -> PersistedUploadItem? in
             guard let source = PersistedMediaSource(item.source)
                     ?? item.checkpoint.map({ .file($0.filePath) }) else { return nil }
@@ -1693,7 +1822,7 @@ final class UploadQueue: ObservableObject {
         } else {
             completionLedgerOverrides[accountIdentifier] = Array(completedSourceKeys)
         }
-        let snapshot = UploadQueueSnapshot(
+        return UploadQueueSnapshot(
             version: UploadQueueSnapshot.version,
             accountIdentifier: accountIdentifier,
             items: storedItems,
@@ -1701,21 +1830,8 @@ final class UploadQueue: ObservableObject {
                 ? [] : Array(completedSourceKeys),
             isUserPaused: isUserPaused,
             completionLedgerOverrides: completionLedgerOverrides.isEmpty ? nil : completionLedgerOverrides,
-            backupSession: candidateSession, remoteConfirmations: remoteConfirmations
+            backupSession: session, remoteConfirmations: remoteConfirmations
         )
-        do {
-            try persistence.save(snapshot)
-            if completionLedgerHealthy { persistenceWarning = nil }
-            publishSession(candidateSession)
-        } catch {
-            publishSession(updatedBackupSession(durable: false))
-            persistenceWarning = "Upload progress could not be saved: \(error.localizedDescription)"
-            DiagnosticEventLog.shared.record(
-                "persistence",
-                "Queue save failed: \(error.localizedDescription)",
-                level: .error
-            )
-        }
     }
 
     private func recordCompletion(for item: UploadItem) {

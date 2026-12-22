@@ -789,6 +789,182 @@ final class GPMCClientTests: XCTestCase {
         XCTAssertEqual(StubProtocol.seen.filter { $0.stubPath == "/auth" }.count, 2)
     }
 
+    /// Google answers 403 for a full account too. Asking for a new connection
+    /// there, or for a new token, would fix nothing.
+    func testA403ThatMeansAFullAccountIsNotACredentialProblem() async throws {
+        StubProtocol.handler = { request in
+            request.stubPath == "/auth"
+                ? .text("Auth=ya29.token\nExpiry=\(Self.farFuture)\n")
+                : StubProtocol.Reply(status: 403, body: Proto.int(1, 8) + Proto.string(2, "Quota exceeded"))
+        }
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        await XCTAssertThrowsGPMC(kind: .storageFull) { try await client.validateReadAccess() }
+        XCTAssertEqual(StubProtocol.seen.filter { $0.stubPath == "/auth" }.count, 1)
+    }
+
+    func testARejectedCredentialKeepsGooglesExplanationButNeverTokenFields() async throws {
+        StubProtocol.handler = { request in
+            request.stubPath == "/auth"
+                ? .text("Auth=ya29.token\nExpiry=\(Self.farFuture)\n")
+                : StubProtocol.Reply(status: 403, body: Proto.int(1, 7) + Proto.string(2, "Photos is turned off"))
+        }
+        do {
+            try await GPMCClient(authData: Self.credential, session: StubProtocol.session()).validateReadAccess()
+            XCTFail("expected a rejection")
+        } catch let error as GPMCError {
+            XCTAssertEqual(error.kind, .credentialRejected)
+            XCTAssertTrue(error.message.contains("Photos is turned off"), error.message)
+        }
+
+        StubProtocol.handler = { _ in .text("Auth=ya29.secret\nExpiry=1\n", status: 403) }
+        do {
+            try await GPMCClient(authData: Self.credential, session: StubProtocol.session()).authenticate()
+            XCTFail("expected a rejection")
+        } catch let error as GPMCError {
+            XCTAssertEqual(error.kind, .credentialRejected)
+            XCTAssertFalse(error.message.contains("secret"), error.message)
+        }
+    }
+
+    // MARK: - Shared token requests
+
+    func testConcurrentUploadsShareOneTokenRequest() async throws {
+        let handler = Self.photosHandler()
+        StubProtocol.handler = { request in
+            if request.stubPath == "/auth" { Thread.sleep(forTimeInterval: 0.05) }
+            return handler(request)
+        }
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let file = try scratchFile()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<10 {
+                group.addTask { _ = try await client.prepareUpload(file: file, filename: "a.jpg") { _ in } }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(StubProtocol.seen.filter { $0.stubPath == "/auth" }.count, 1)
+    }
+
+    /// Several requests can be refused for the same old token. The replacement
+    /// the first refusal fetched must serve the others.
+    func testRefusalsOfOneOldTokenFetchOneReplacement() async throws {
+        let issued = Counter()
+        StubProtocol.handler = { request in
+            if request.stubPath == "/auth" {
+                issued.bump()
+                return .text("Auth=token-\(issued.value)\nExpiry=\(Self.farFuture)\n")
+            }
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer token-1" {
+                Thread.sleep(forTimeInterval: Double.random(in: 0...0.05))
+                return .text("", status: 401)
+            }
+            return .ok(headers: ["X-GUploader-UploadID": "upload-123"])
+        }
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let file = try scratchFile()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<10 {
+                group.addTask { _ = try await client.prepareUpload(file: file, filename: "a.jpg") { _ in } }
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(issued.value, 2)
+    }
+
+    func testACancelledCallerLeavesTheSharedTokenRequestToTheOthers() async throws {
+        let release = DispatchSemaphore(value: 0)
+        StubProtocol.handler = { _ in
+            _ = release.wait(timeout: .now() + 5)
+            return .text("Auth=ya29.token\nExpiry=\(Self.farFuture)\n")
+        }
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let staying = Task { try await client.authenticate() }
+        let leaving = Task { try await client.authenticate() }
+        while StubProtocol.seen.isEmpty { try await Task.sleep(nanoseconds: 1_000_000) }
+        leaving.cancel()
+        do {
+            try await leaving.value
+            XCTFail("expected the cancelled caller to stop waiting")
+        } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        release.signal()
+        try await staying.value
+        XCTAssertEqual(StubProtocol.seen.count, 1)
+    }
+
+    // MARK: - Refused file transfers
+
+    /// A PUT can sit in the background session longer than its token lives.
+    @MainActor
+    func testARefusedTransferIsRepeatedWithANewTokenInsteadOfDisconnectingTheAccount() async throws {
+        let puts = Counter(), issued = Counter()
+        let handler = Self.photosHandler()
+        StubProtocol.handler = { request in
+            if request.stubPath == "/auth" {
+                issued.bump()
+                return .text("Auth=token-\(issued.value)\nExpiry=\(Self.farFuture)\n")
+            }
+            if request.httpMethod == "PUT" {
+                puts.bump()
+                if request.value(forHTTPHeaderField: "Authorization") == "Bearer token-1" { return .text("", status: 401) }
+            }
+            return handler(request)
+        }
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let queue = UploadQueue(worker: PhotosUploader(exporter: MediaExporter()) { client }.worker(),
+                                sleeper: { _ in await Task.yield() })
+        var rejected = false
+        queue.onCredentialRejected = { _ in rejected = true }
+        queue.enqueue([.file(try scratchFile())])
+        let deadline = Date().addingTimeInterval(5)
+        while !queue.isIdle, queue.haltReason == nil, Date() < deadline { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertEqual(queue.items.first?.state, .done)
+        XCTAssertFalse(rejected)
+        XCTAssertEqual(puts.value, 2)
+        XCTAssertEqual(issued.value, 2)
+    }
+
+    @MainActor
+    func testASecondRefusedTransferStopsTheQueueAndAllowsAnotherTryAfterReconnecting() async throws {
+        let puts = Counter()
+        let handler = Self.photosHandler()
+        StubProtocol.handler = { request in
+            guard request.httpMethod == "PUT" else { return handler(request) }
+            puts.bump()
+            return puts.value == 4 ? handler(request) : .text("", status: 403)
+        }
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let queue = UploadQueue(worker: PhotosUploader(exporter: MediaExporter()) { client }.worker(),
+                                sleeper: { _ in await Task.yield() })
+        var rejected = false
+        queue.onCredentialRejected = { _ in rejected = true }
+        queue.enqueue([.file(try scratchFile())])
+        var deadline = Date().addingTimeInterval(5)
+        while queue.haltReason == nil, Date() < deadline { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertTrue(rejected)
+        XCTAssertEqual(puts.value, 2, "a dead account must not cost a transfer per attempt")
+        XCTAssertEqual(queue.items.first?.state, .queued)
+
+        queue.resume()
+        deadline = Date().addingTimeInterval(5)
+        while !queue.isIdle, queue.haltReason == nil, Date() < deadline { try await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertEqual(queue.items.first?.state, .done)
+    }
+
+    func testAStoredTransferRefusalIsNotACredentialRejection() async throws {
+        let client = try GPMCClient(authData: Self.credential, session: StubProtocol.session())
+        let url = URL(string: "https://example.com/upload")!
+        let prepared = PreparedUpload(uploadURL: url, hash: Data(repeating: 1, count: 20),
+            filename: "photo.jpg", modified: Date(), byteCount: 42, receipt: nil)
+        for status in [401, 403] {
+            let result = BackgroundFileUploadTransport.StoredResult(url: url, statusCode: status, headers: [:],
+                body: Data(), errorCode: nil, errorDescription: nil)
+            await XCTAssertThrowsGPMC(kind: .transferRejected) {
+                _ = try await client.completedTransfer(prepared, result: result.fileUploadResult())
+            }
+        }
+        XCTAssertTrue(GPMCError(kind: .transferRejected, message: "x").isRetryable)
+    }
+
     // MARK: - Commit policy
 
     /// `Proto.fields` returns only length-delimited fields, and the storage
