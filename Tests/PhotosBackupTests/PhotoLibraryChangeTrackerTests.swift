@@ -365,4 +365,11 @@ final class BackupScopePersistenceTests: XCTestCase {
         XCTAssertNil(tracker.coverage(for: changed))
         XCTAssertNil(PhotoLibraryChangeTracker(url: url, observesLibraryChanges: false).coverage(for: changed))
     }
+
+    func testLibraryIsNotObservedBeforeAccessIsDecided() {
+        XCTAssertFalse(PhotoLibraryChangeTracker.canObserve(.notDetermined), "registering would show the system prompt")
+        XCTAssertFalse(PhotoLibraryChangeTracker.canObserve(.denied))
+        XCTAssertTrue(PhotoLibraryChangeTracker.canObserve(.authorized))
+        XCTAssertTrue(PhotoLibraryChangeTracker.canObserve(.limited))
+    }
 }

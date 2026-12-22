@@ -66,6 +66,7 @@ struct PrimaryButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+            .multilineTextAlignment(.center)
             .font(.headline)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)

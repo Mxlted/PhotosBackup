@@ -68,4 +68,16 @@ final class ActivityBrowserTests: XCTestCase {
         XCTAssertEqual(page.count, 200)
         XCTAssertEqual(Array(expanded.prefix(200)), page)
     }
+
+    func testFailuresAreGroupedByReasonWithTheMostCommonFirst() {
+        let rare = item(.failed(reason: "Missing file", retryable: false), name: "One.JPG")
+        let common = (0..<30).map { item(.failed(reason: "No connection", retryable: true), name: "Photo \($0)") }
+        let groups = FailureGroup.grouping([rare, item(.done)] + common + [item(.queued)])
+        XCTAssertEqual(groups.map(\.reason), ["No connection", "Missing file"])
+        XCTAssertEqual(groups[0].ids, common.map(\.id), "retrying a group must reach every file in it")
+        XCTAssertEqual(groups[0].names.count, FailureGroup.nameLimit)
+        XCTAssertEqual(groups[1].names, ["One.JPG"])
+        let tied = FailureGroup.grouping([rare, common[0]])
+        XCTAssertEqual(tied.map(\.reason), ["Missing file", "No connection"], "ties keep queue order")
+    }
 }

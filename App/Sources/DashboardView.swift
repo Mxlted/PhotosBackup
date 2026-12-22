@@ -5,9 +5,14 @@ struct DashboardBackupStatus {
     let title: String
     let detail: String
 
-    init(accountUsable: Bool, pauseReason: String?, remaining: Int, failed: Int,
+    init(accountUsable: Bool, signInRejected: Bool = false, pauseReason: String?, remaining: Int, failed: Int,
          completed: Int, hasSelectedAlbums: Bool) {
-        if !accountUsable {
+        if signInRejected {
+            title = "Sign in again"
+            detail = remaining > 0
+                ? "Google no longer accepts the saved sign-in. \(Self.items(remaining)) will continue after you sign in."
+                : "Google no longer accepts the saved sign-in."
+        } else if !accountUsable {
             title = "Connect to back up"
             detail = "Keep a copy of your photos and videos in Google Photos."
         } else if let pauseReason {
@@ -15,16 +20,39 @@ struct DashboardBackupStatus {
             detail = pauseReason
         } else if remaining > 0 {
             title = "Backing up…"
-            detail = "\(remaining) items remaining"
+            detail = "\(Self.items(remaining)) remaining"
         } else if failed > 0 {
             title = "Backup needs attention"
-            detail = "\(failed) items failed — open Activity to retry"
+            detail = "\(Self.items(failed)) couldn’t be backed up."
         } else {
             title = completed > 0 ? "No uploads waiting" : "Ready to back up"
             detail = hasSelectedAlbums
                 ? "No pending uploads. Use Back Up Now to check your selected albums."
                 : "Choose albums to protect"
         }
+    }
+
+    static func items(_ count: Int) -> String { "\(count.formatted()) item\(count == 1 ? "" : "s")" }
+    static func storageMode(useQuota: Bool) -> String {
+        useQuota ? "Set to use Google storage" : "Set not to use Google storage"
+    }
+    /// Title case, for button labels.
+    static func buttonItems(_ count: Int) -> String { "\(count.formatted()) Item\(count == 1 ? "" : "s")" }
+}
+
+/// The one action Home leads with, so the button always answers the status
+/// written above it.
+enum DashboardPrimaryAction: Equatable {
+    case connect, signInAgain, resume, retryFailed(Int), chooseAlbums, backUpNow
+
+    init(accountUsable: Bool, signInRejected: Bool, canResume: Bool, pauseReason: String?,
+         remaining: Int, failed: Int, hasSelectedAlbums: Bool) {
+        if signInRejected { self = .signInAgain }
+        else if !accountUsable { self = .connect }
+        else if canResume { self = .resume }
+        else if pauseReason == nil, remaining == 0, failed > 0 { self = .retryFailed(failed) }
+        else if !hasSelectedAlbums { self = .chooseAlbums }
+        else { self = .backUpNow }
     }
 }
 
@@ -43,7 +71,7 @@ struct DashboardView: View {
     let onActivity: () -> Void
     @State private var showPicker = false
     @State private var showingStopBackupConfirmation = false
-    @State private var manualRunMessage: String?
+    @State private var runOutcome: AutomaticBackupCoordinator.ManualRunOutcome?
     @State private var isStartingManualRun = false
 
     private var selectedAlbums: [PhotoAlbum] {
@@ -56,8 +84,8 @@ struct DashboardView: View {
                 LazyVStack(spacing: 20) {
                     accountBanner
                     backupHero
-                    if let manualRunMessage {
-                        Label(manualRunMessage, systemImage: "info.circle")
+                    if let runNote {
+                        Label(runNote, systemImage: "info.circle")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -97,7 +125,16 @@ struct DashboardView: View {
                 albums.refreshInBackground()
                 refreshBackedUpCounts()
             }
-            .onChange(of: preferences.selectedAlbumIDs) { _ in refreshBackedUpCounts() }
+            .onChange(of: preferences.selectedAlbumIDs) { _ in
+                runOutcome = nil
+                refreshBackedUpCounts()
+            }
+            .onChange(of: queue.isIdle) { idle in
+                // A result describes the queue it was given for. The note for a
+                // run that just started arrives alongside this change, so keep it.
+                if idle || runOutcome?.isRunning != true { runOutcome = nil }
+            }
+            .onChange(of: queue.activeAccountScope) { _ in runOutcome = nil }
             .onChange(of: albums.refreshRevision) { _ in refreshBackedUpCounts() }
             .onChange(of: queue.albumProgressRevision) { _ in refreshBackedUpCounts() }
         }
@@ -121,25 +158,17 @@ struct DashboardView: View {
             EmptyView()
         case .connected:
             if let warning = account.persistenceWarning {
-                banner(color: .orange, symbol: "key.slash", title: "Sign-in isn’t saved", message: warning, showsChevron: false)
+                banner(color: .orange, symbol: "key.slash", title: "Sign-in isn’t saved", message: warning)
             }
-        case .rejected(_, let reason):
-            Button(action: onConnect) {
-                banner(color: .red, symbol: "exclamationmark.arrow.circlepath", title: "Sign in again", message: reason, showsChevron: true)
-            }
-            .buttonStyle(.plain)
+        case .rejected:
+            // The hero says this and carries the button; Settings has the reason.
+            EmptyView()
         }
     }
 
     private var backupHero: some View {
         VStack(alignment: .leading, spacing: 22) {
-            HStack(spacing: 8) {
-                Image(systemName: "cloud")
-                Text("GOOGLE PHOTOS").tracking(1.4)
-            }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(BackupTheme.blue)
-            .accessibilityElement(children: .combine)
+            storageLink
 
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -186,33 +215,27 @@ struct DashboardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if account.status.isUsable, queue.failedCount > 0 { failureLink }
+
             primaryAction
 
             if account.status.isUsable {
-                Button { showPicker = true } label: {
-                    Label("Choose individual photos", systemImage: "photo.badge.plus")
-                        .font(.subheadline.weight(.medium))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                VStack(spacing: 0) {
+                    // Retrying cannot fix every failure, so one stuck item must
+                    // not take away the way to check for new photos.
+                    if case .retryFailed = primary, !selectedAlbums.isEmpty {
+                        secondaryAction(isStartingManualRun ? "Checking albums…" : "Back Up Now",
+                                        symbol: "arrow.up.circle", action: backUpSelectedAlbums)
+                            .disabled(isStartingManualRun)
+                    }
+                    secondaryAction("Choose individual photos", symbol: "photo.badge.plus") { showPicker = true }
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(BackupTheme.blue)
                 .padding(.top, -14)
             }
 
-            if !queue.isIdle || queue.isUserPaused {
+            if account.status.isUsable, !queue.isIdle {
                 HStack(spacing: 10) {
-                    if queue.isUserPaused {
-                        Button {
-                            queue.resumeUserPausedUploads()
-                        } label: {
-                            Label("Resume", systemImage: "play.circle")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(BackupTheme.blue)
-                        .disabled(!account.status.isUsable)
-                    } else if queue.pauseReason == nil {
+                    if queue.pauseReason == nil {
                         Button {
                             queue.pauseAfterCurrentUploads()
                         } label: {
@@ -225,43 +248,107 @@ struct DashboardView: View {
                         .accessibilityHint("Lets uploads in progress finish, then holds the remaining queue")
                     }
 
-                    if !queue.isIdle {
-                        Button(role: .destructive) {
-                            showingStopBackupConfirmation = true
-                        } label: {
-                            Label("Stop", systemImage: "stop.circle")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
+                    Button(role: .destructive) {
+                        showingStopBackupConfirmation = true
+                    } label: {
+                        Label("Stop", systemImage: "stop.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
                 }
             }
         }
         .backupCard(padding: 22)
     }
 
+    /// The reason to use the app, stated as the setting it is: whether Google
+    /// honours it is up to Google, and the linked page says so.
+    private var storageLink: some View {
+        NavigationLink { UploadPreferencesView() } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "cloud")
+                Text(DashboardBackupStatus.storageMode(useQuota: preferences.useQuota))
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+            }
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(BackupTheme.blue)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens storage and quality settings")
+        .padding(.vertical, -13)
+    }
+
     @ViewBuilder private var primaryAction: some View {
-        if !account.status.isUsable {
+        switch primary {
+        case .connect:
             Button(action: onConnect) {
                 Label("Connect Google Photos", systemImage: "person.crop.circle.badge.plus")
             }
             .buttonStyle(PrimaryButtonStyle())
             .disabled(account.status == .loading)
-        } else if selectedAlbums.isEmpty {
+        case .signInAgain:
+            Button(action: onConnect) {
+                Label("Sign In Again", systemImage: "person.crop.circle.badge.exclamationmark")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+        case .resume:
+            Button { queue.resumeBackup() } label: {
+                Label("Resume Backup", systemImage: "play.circle")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+        case .retryFailed(let count):
+            Button { queue.retryAllFailed() } label: {
+                Label("Retry \(DashboardBackupStatus.buttonItems(count))", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(PrimaryButtonStyle())
+        case .chooseAlbums:
             Button(action: onAlbums) {
                 Label("Choose Albums", systemImage: "rectangle.stack.badge.plus")
             }
             .buttonStyle(PrimaryButtonStyle())
-        } else {
+        case .backUpNow:
             Button(action: backUpSelectedAlbums) {
                 Label(isStartingManualRun ? "Checking albums…" : "Back Up Now",
                       systemImage: "arrow.up.circle")
             }
             .buttonStyle(PrimaryButtonStyle())
-            .disabled(isStartingManualRun || queue.isUserPaused)
+            .disabled(isStartingManualRun)
         }
+    }
+
+    private func secondaryAction(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(BackupTheme.blue)
+    }
+
+    private var failureLink: some View {
+        Button(action: onActivity) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                Text("See why \(DashboardBackupStatus.items(queue.failedCount)) failed")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens Activity")
+        .padding(.vertical, -10)
     }
 
     private var backupTools: some View {
@@ -390,7 +477,7 @@ struct DashboardView: View {
         .accessibilityHint("Opens account settings")
     }
 
-    private func banner(color: Color, symbol: String, title: String, message: String, showsChevron: Bool = false) -> some View {
+    private func banner(color: Color, symbol: String, title: String, message: String) -> some View {
         HStack(spacing: 12) {
             Image(systemName: symbol).font(.title3).foregroundStyle(color).frame(width: 28)
             VStack(alignment: .leading, spacing: 2) {
@@ -398,7 +485,6 @@ struct DashboardView: View {
                 Text(message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
-            if showsChevron { Image(systemName: "chevron.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary) }
         }
         .padding(14)
         .background(color.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -415,26 +501,40 @@ struct DashboardView: View {
     }
 
     private var backupStatus: DashboardBackupStatus {
-        DashboardBackupStatus(accountUsable: account.status.isUsable, pauseReason: queue.pauseReason,
+        DashboardBackupStatus(accountUsable: account.status.isUsable, signInRejected: signInRejected,
+                              pauseReason: queue.pauseReason,
                               remaining: queue.activeCount, failed: queue.failedCount,
                               completed: queue.completedSourceCount, hasSelectedAlbums: !selectedAlbums.isEmpty)
     }
 
+    private var signInRejected: Bool {
+        if case .rejected = account.status { return true }
+        return false
+    }
+
+    private var primary: DashboardPrimaryAction {
+        DashboardPrimaryAction(accountUsable: account.status.isUsable, signInRejected: signInRejected,
+                               canResume: queue.canResume, pauseReason: queue.pauseReason,
+                               remaining: queue.activeCount, failed: queue.failedCount,
+                               hasSelectedAlbums: !selectedAlbums.isEmpty)
+    }
+
+    private var hasIdleFailures: Bool { queue.isIdle && queue.failedCount > 0 }
+
     private var heroProgress: Double {
-        if !account.status.isUsable || queue.pauseReason != nil { return 0.18 }
-        return queue.isIdle ? 1 : max(queue.overallFraction, 0.04)
+        queue.isIdle ? 1 : max(queue.overallFraction, 0.04)
     }
 
     private var heroTint: Color {
         if !account.status.isUsable || queue.pauseReason != nil { return .orange }
-        if queue.failedCount > 0 { return .red }
+        if hasIdleFailures { return .red }
         return BackupTheme.blue
     }
 
     private var heroSymbol: String {
         if !account.status.isUsable { return "link" }
         if queue.pauseReason != nil { return "pause.fill" }
-        if queue.failedCount > 0 { return "exclamationmark" }
+        if hasIdleFailures { return "exclamationmark" }
         return queue.isIdle ? "cloud" : "arrow.up"
     }
 
@@ -452,21 +552,37 @@ struct DashboardView: View {
     private func backUpSelectedAlbums() {
         guard !isStartingManualRun else { return }
         isStartingManualRun = true
-        manualRunMessage = nil
+        runOutcome = nil
         Task {
             let outcome = await automaticBackup.backUpSelectedAlbumsNow()
             isStartingManualRun = false
-            manualRunMessage = Self.message(for: outcome)
+            runOutcome = outcome
         }
+    }
+
+    /// A run in progress is only described while it is really progressing; the
+    /// hero explains a pause or a lost sign-in.
+    private var runNote: String? {
+        guard let runOutcome, account.status.isUsable else { return nil }
+        if runOutcome.isRunning, queue.isIdle || queue.pauseReason != nil { return nil }
+        return Self.message(for: runOutcome)
     }
 
     static func message(for outcome: AutomaticBackupCoordinator.ManualRunOutcome) -> String {
         switch outcome {
         case .noLibraryAccess: return "Allow photo access in Settings to back up your albums."
         case .noAlbumsSelected: return "Choose albums in the Albums tab first."
-        case .nothingToDo: return "Everything in your selected albums is already backed up."
-        case .started(let count): return "Backing up \(count.formatted()) items. Watch progress in Activity."
-        case .rechecking(let count): return "Re-checking \(count.formatted()) items against Google Photos."
+        case .nothingMatches: return "No photos or videos match your selected albums and backup settings."
+        case .allBackedUp: return "Everything selected for backup is already backed up."
+        case .partlyChecked: return "Nothing new to add, but some photos couldn’t be checked. Try again in a moment."
+        case .unfinished(let standing):
+            var parts = ["Nothing new to add."]
+            if standing.waiting > 0 { parts.append("Photos already in the queue are still waiting to back up.") }
+            if standing.failed > 0 { parts.append("Some items failed. Retry them to finish your backup.") }
+            if standing.cancelled > 0 { parts.append("Items you cancelled aren’t backed up. You can retry them in Activity.") }
+            return parts.joined(separator: " ")
+        case .started(let count): return "Backing up \(DashboardBackupStatus.items(count)). Watch progress in Activity."
+        case .rechecking(let count): return "Re-checking \(DashboardBackupStatus.items(count)) against Google Photos."
         }
     }
 
@@ -478,6 +594,7 @@ struct DashboardView: View {
     }
 
     private func stopBackup() {
+        runOutcome = nil
         preferences.automaticBackup = false
         queue.cancelAll()
     }

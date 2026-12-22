@@ -533,6 +533,35 @@ final class UploadQueue: ObservableObject {
         return EnqueueOutcome(accepted: accepted.map(\.id), reachedLimit: reachedLimit)
     }
 
+    /// Where a scanned selection stands once nothing new was added for it.
+    /// "Nothing new to queue" is not "backed up": a source is also skipped when
+    /// it is still waiting, has failed, or was cancelled by hand.
+    struct SelectionStanding: Equatable {
+        var waiting = 0
+        var failed = 0
+        var cancelled = 0
+        var isBackedUp: Bool { waiting == 0 && failed == 0 && cancelled == 0 }
+    }
+
+    func standing(of sources: [MediaSource]) -> SelectionStanding {
+        var standing = SelectionStanding()
+        var seen: Set<String> = []
+        for source in sources {
+            guard let key = source.queueDeduplicationKey, seen.insert(key).inserted else { continue }
+            guard let index = indexBySourceKey[key] else {
+                if !completedSourceKeys.contains(key) { standing.waiting += 1 }
+                continue
+            }
+            switch items[index].state {
+            case .done, .alreadyBackedUp: break
+            case .failed: standing.failed += 1
+            case .cancelled: standing.cancelled += 1
+            default: standing.waiting += 1
+            }
+        }
+        return standing
+    }
+
     func cancel(_ id: UUID) {
         guard let index = index(of: id), !items[index].state.isFinished else { return }
         userCancelled.insert(id)
@@ -623,6 +652,17 @@ final class UploadQueue: ObservableObject {
         persistNow()
         DiagnosticEventLog.shared.record("queue", "You resumed backup")
         pump()
+    }
+
+    /// Whether a tap on Resume can restart the queue. The other pause reasons
+    /// (no Wi-Fi, a rate limit, iOS taking time back) clear on their own.
+    var canResume: Bool { haltReason != nil || isUserPaused }
+
+    /// The one Resume the UI offers. A queue can be stopped by Google and
+    /// paused by hand at once, and one tap has to clear both.
+    func resumeBackup() {
+        if haltReason != nil { resume() }
+        resumeUserPausedUploads()
     }
 
     func retry(_ id: UUID) {

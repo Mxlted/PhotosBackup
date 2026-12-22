@@ -20,38 +20,46 @@ struct UploadsView: View {
     @StateObject private var browser = ActivityBrowser()
     @StateObject private var fileImport = FileImportController()
 
-    /// A failed row's full text, snapshotted when it is tapped. The row itself
-    /// can be retried or cleared while the sheet is open.
+    /// The full text of one failed row, or of every row that failed the same
+    /// way, snapshotted when it is tapped. The rows themselves can be retried or
+    /// cleared while the sheet is open.
     private struct FailureDetail: Identifiable {
-        let id: UUID
-        let name: String
+        let id = UUID()
+        let itemIDs: [UUID]
+        let names: [String]
         let reason: String
+        var unlistedCount: Int { itemIDs.count - names.count }
     }
+
+    private static let browsingAnchor = "activity-browsing"
 
     var body: some View {
         NavigationView {
-            List {
-                if !queue.items.isEmpty { overviewSection }
-                manualBackupSection
-                if let reason = queue.pauseReason { pausedSection(reason) }
-                else if let reason = queue.admissionStatusReason {
-                    Section {
-                        Label("Waiting to continue", systemImage: "clock")
-                            .font(.subheadline.weight(.semibold))
-                        Text(reason).font(.footnote).foregroundStyle(.secondary)
+            ScrollViewReader { scroll in
+                List {
+                    if !queue.items.isEmpty { overviewSection }
+                    if let reason = queue.pauseReason { pausedSection(reason) }
+                    else if let reason = queue.admissionStatusReason {
+                        Section {
+                            Label("Waiting to continue", systemImage: "clock")
+                                .font(.subheadline.weight(.semibold))
+                            Text(reason).font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
+                    if let warning = queue.persistenceWarning { persistenceWarningSection(warning) }
+                    if queue.failedCount > 0, !browser.failureGroups.isEmpty { failuresSection(scroll) }
+                    manualBackupSection
+                    if queue.items.isEmpty { emptySection }
+                    else {
+                        browsingSection
+                        activitySection
+                    }
+                    Section {
+                        BlackScreenBackupControls(onStart: onBlackScreen)
+                            .padding(.vertical, 4)
+                    }
+                    if !queue.items.isEmpty { activityHelpSection }
                 }
-                if let warning = queue.persistenceWarning { persistenceWarningSection(warning) }
-                if queue.items.isEmpty { emptySection }
-                else {
-                    browsingSection
-                    activitySection
-                }
-                Section {
-                    BlackScreenBackupControls(onStart: onBlackScreen)
-                        .padding(.vertical, 4)
-                }
-                if !queue.items.isEmpty { activityHelpSection }
             }
             .listStyle(.insetGrouped)
             .backupListBackground()
@@ -165,7 +173,7 @@ struct UploadsView: View {
     private var activitySubtitle: String {
         if queue.pauseReason != nil { return "Your progress is here when you’re ready." }
         if queue.activeCount > 0 { return "Follow your photos and videos below." }
-        if queue.failedCount > 0 { return "Open an item below to see what happened." }
+        if queue.failedCount > 0 { return "See what went wrong below, then retry." }
         return "Review your recent activity below."
     }
 
@@ -273,12 +281,53 @@ struct UploadsView: View {
         Section {
             Label("Backup Paused", systemImage: "pause.circle.fill").foregroundStyle(.orange)
             Text(reason).font(.footnote).foregroundStyle(.secondary)
-            if queue.haltReason != nil {
-                Button("Resume Backup") { queue.resume() }.disabled(!account.status.isUsable)
-            } else if queue.isUserPaused {
-                Button("Resume Backup") { queue.resumeUserPausedUploads() }
-                    .disabled(!account.status.isUsable)
+            if queue.canResume {
+                Button("Resume Backup") { queue.resumeBackup() }.disabled(!account.status.isUsable)
             }
+        }
+    }
+
+    /// Why uploads failed, ahead of everything else. Grouping keeps one cause to
+    /// one row; the list below still has every file.
+    private func failuresSection(_ scroll: ScrollViewProxy) -> some View {
+        Section {
+            ForEach(browser.failureGroups.prefix(3)) { group in
+                Button {
+                    inspectedFailure = FailureDetail(itemIDs: group.ids, names: group.names, reason: group.reason)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(group.reason).font(.subheadline).foregroundStyle(.primary).lineLimit(3)
+                            Text(DashboardBackupStatus.items(group.ids.count)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary).accessibilityHidden(true)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Opens the full error message and retry options")
+            }
+            if browser.failureGroups.count > 3 {
+                Button("Show all failed items") {
+                    search = ""
+                    filter = .failed
+                    withAnimation { scroll.scrollTo(Self.browsingAnchor, anchor: .top) }
+                }
+            }
+            Button { queue.retryAllFailed() } label: {
+                Label(queue.failedCount == 1 ? "Retry 1 Item" : "Retry All \(queue.failedCount.formatted()) Items",
+                      systemImage: "arrow.clockwise")
+                    .font(.body.weight(.semibold))
+            }
+            .disabled(!account.status.isUsable)
+        } header: {
+            Text("Needs attention")
         }
     }
 
@@ -381,6 +430,7 @@ struct UploadsView: View {
                     Text("\(filterTitle(category)) (\(browser.counts[category, default: 0]))").tag(category)
                 }
             }
+            .id(Self.browsingAnchor)
             if queue.failedCount > 0 {
                 Toggle("Select items needing attention", isOn: $selectingFailures)
                     .onChange(of: selectingFailures) { if !$0 { selectedFailures.removeAll() } }
@@ -449,7 +499,7 @@ struct UploadsView: View {
             }
             if case .failed(let reason, _) = item.state {
                 Button {
-                    inspectedFailure = FailureDetail(id: item.id, name: item.name, reason: reason)
+                    inspectedFailure = FailureDetail(itemIDs: [item.id], names: [item.name], reason: reason)
                 } label: {
                     activityRowContent(item)
                         .contentShape(Rectangle())
@@ -486,9 +536,8 @@ struct UploadsView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if case .failed = item.state {
-                    Label("Needs attention · View details", systemImage: "exclamationmark.circle")
-                        .font(.caption).foregroundStyle(.orange)
+                if case .failed(let reason, _) = item.state {
+                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 } else {
                     Text(item.state.label).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
@@ -505,7 +554,6 @@ struct UploadsView: View {
     private func failureSheet(_ failure: FailureDetail) -> some View {
         NavigationView {
             List {
-                Section("Item") { Text(failure.name).font(.subheadline) }
                 Section("What happened") {
                     Text(failure.reason)
                         .font(.footnote)
@@ -514,15 +562,24 @@ struct UploadsView: View {
                 }
                 Section {
                     Button {
-                        UIPasteboard.general.string = "\(failure.name)\n\(failure.reason)"
+                        UIPasteboard.general.string = (failure.names
+                            + (failure.unlistedCount > 0 ? ["and \(failure.unlistedCount.formatted()) more"] : [])
+                            + [failure.reason]).joined(separator: "\n")
                     } label: {
                         Label("Copy Details", systemImage: "doc.on.doc")
                     }
                     Button {
-                        queue.retry(failure.id)
+                        queue.retrySelectedFailed(Set(failure.itemIDs))
                         inspectedFailure = nil
                     } label: {
-                        Label("Retry This Item", systemImage: "arrow.clockwise")
+                        Label(failure.itemIDs.count == 1 ? "Retry This Item"
+                                : "Retry \(DashboardBackupStatus.buttonItems(failure.itemIDs.count))", systemImage: "arrow.clockwise")
+                    }
+                }
+                Section(failure.itemIDs.count == 1 ? "Item" : DashboardBackupStatus.items(failure.itemIDs.count)) {
+                    ForEach(Array(failure.names.enumerated()), id: \.offset) { Text($0.element).font(.subheadline) }
+                    if failure.unlistedCount > 0 {
+                        Text("and \(failure.unlistedCount.formatted()) more").font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
             }

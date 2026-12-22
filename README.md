@@ -87,7 +87,7 @@ Photos credential, and an authenticated `photosdata-pa` request succeeds.
 The Xcode project, app target, and scheme are named `PhotosBackup`; the
 user-facing app is named **Photos Backup**.
 
-The latest release is [**0.6.0**](https://github.com/Mxlted/PhotosBackup/releases/tag/0.6.0).
+The latest release is [**0.6.1**](https://github.com/Mxlted/PhotosBackup/releases/tag/0.6.1).
 Every push to `main` and pull request runs protocol tests on macOS and the
 offline suite on an iPhone simulator. CI explicitly excludes the 2 live tests.
 

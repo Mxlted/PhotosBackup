@@ -132,7 +132,7 @@ struct SettingsView: View {
                 settingsLabel("Photos & videos", symbol: "photo.on.rectangle.angled", detail: "Live Photos and edited originals")
             }
             NavigationLink {
-                uploadSettings
+                UploadPreferencesView()
             } label: {
                 settingsLabel("Upload preferences", symbol: "arrow.up.circle", detail: "Quality, storage and upload speed")
             }
@@ -169,48 +169,6 @@ struct SettingsView: View {
         }
         .backupListBackground()
         .navigationTitle("Photos & videos")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var uploadSettings: some View {
-        Form {
-            Section {
-                Toggle("Storage Saver", isOn: $preferences.storageSaver)
-            } header: {
-                Text("Photo quality")
-            } footer: {
-                Text("Asks Google Photos to reduce file sizes. Leave off to send the original files.")
-            }
-            Section {
-                Toggle("Use Google storage quota", isOn: $preferences.useQuota)
-                DisclosureGroup("How storage and quality work") {
-                    Text("With this option off, uploads identify as an older Pixel phone so they do not count against Google storage. This relies on an unofficial Google Photos connection.")
-                    Text("Google Photos may label these uploads “Storage saver” even when the original file was kept. Check the file size, or Google Photos on the web, for the actual quality.")
-                }
-                .font(.subheadline)
-            } header: {
-                Text("Google storage")
-            } footer: {
-                Text("When off, uploads use the older Pixel storage behavior. Google may change how this works.")
-            }
-            Section {
-                Picker("Uploads at once", selection: $preferences.concurrentUploads) {
-                    ForEach(Array(UploadQueue.concurrencyRange), id: \.self) { count in
-                        Text(count == 2 ? "2 · Recommended" : count.formatted()).tag(count)
-                    }
-                }
-                DisclosureGroup("About upload speed") {
-                    Text("More uploads can finish large backups sooner, but each needs a full-size temporary copy on your iPhone. Higher values use more storage, battery and data at once. Lowering the setting lets uploads already running finish first.")
-                }
-                .font(.subheadline)
-            } header: {
-                Text("Upload speed")
-            } footer: {
-                Text("Two uploads at once is a good balance for most iPhones.")
-            }
-        }
-        .backupListBackground()
-        .navigationTitle("Upload preferences")
         .navigationBarTitleDisplayMode(.inline)
     }
 

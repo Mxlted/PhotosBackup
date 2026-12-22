@@ -512,7 +512,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
     /// Overlapping windows release only their own token; any incomplete scan keeps
     /// this logical session incomplete until a later complete discovery succeeds.
     private func discoverSelection(full: Bool, reverify: Bool = false, limit: Int? = nil)
-        async -> (hasMatches: Bool, outcome: UploadQueue.EnqueueOutcome, released: Int)? {
+        async -> (sources: [MediaSource], complete: Bool, outcome: UploadQueue.EnqueueOutcome, released: Int)? {
         let owner = queue.beginDiscovery()
         var complete = false
         defer { queue.endDiscovery(owner, complete: complete); refreshHealth() }
@@ -536,7 +536,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
             complete = committed && scope == selectedScope && !outcome.reachedLimit && scan.coverage != nil
                 && scan.coverage?.unavailableMetadataCount == 0
         }
-        return (!scan.sources.isEmpty, outcome, released)
+        return (scan.sources, complete, outcome, released)
     }
 
     /// Discovery has already durably enqueued the entire selection. Do not
@@ -561,9 +561,30 @@ final class AutomaticBackupCoordinator: ObservableObject {
     enum ManualRunOutcome: Equatable {
         case noLibraryAccess
         case noAlbumsSelected
-        case nothingToDo
+        /// The selected albums, filtered by the backup settings, are empty.
+        case nothingMatches
+        case allBackedUp
+        /// Nothing new to add, but part of the selection is not backed up.
+        case unfinished(UploadQueue.SelectionStanding)
+        /// Nothing new to add, and the scan could not account for every photo.
+        case partlyChecked
         case started(count: Int)
         case rechecking(count: Int)
+
+        var isRunning: Bool {
+            switch self {
+            case .started, .rechecking: return true
+            default: return false
+            }
+        }
+    }
+
+    /// What a run that queued nothing may truthfully claim.
+    static func outcomeWithNothingQueued(hasMatches: Bool, scanComplete: Bool,
+                                         standing: UploadQueue.SelectionStanding) -> ManualRunOutcome {
+        if !standing.isBackedUp { return .unfinished(standing) }
+        if !scanComplete { return .partlyChecked }
+        return hasMatches ? .allBackedUp : .nothingMatches
     }
 
     /// "Back Up Now". Queues the entire selection, so the count reported back is
@@ -572,7 +593,11 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.manual, .noAlbumsSelected) }
         guard let result = await discoverSelection(full: true) else { return noteManual(.manual, .noLibraryAccess) }
         let total = result.outcome.accepted.count + result.released
-        guard total > 0 else { return noteManual(.manual, .nothingToDo) }
+        guard total > 0 else {
+            return noteManual(.manual, Self.outcomeWithNothingQueued(
+                hasMatches: !result.sources.isEmpty, scanComplete: result.complete,
+                standing: queue.standing(of: result.sources)))
+        }
         startForegroundRun(source: .manual)
         return .started(count: total)
     }
@@ -584,7 +609,11 @@ final class AutomaticBackupCoordinator: ObservableObject {
         guard !preferences.selectedAlbumIDs.isEmpty else { return noteManual(.recheck, .noAlbumsSelected) }
         guard let result = await discoverSelection(full: true, reverify: true) else { return noteManual(.recheck, .noLibraryAccess) }
         let total = result.outcome.accepted.count + result.released
-        guard total > 0 else { return noteManual(.recheck, .nothingToDo) }
+        guard total > 0 else {
+            return noteManual(.recheck, Self.outcomeWithNothingQueued(
+                hasMatches: !result.sources.isEmpty, scanComplete: result.complete,
+                standing: queue.standing(of: result.sources)))
+        }
         startForegroundRun(source: .recheck)
         return .rechecking(count: total)
     }
@@ -595,13 +624,17 @@ final class AutomaticBackupCoordinator: ObservableObject {
         switch outcome {
         case .noAlbumsSelected: reason = "no albums are selected"
         case .noLibraryAccess: reason = "the photo library cannot be read (\(DiagnosticReportBuilder.photoAuthorization()))"
-        case .nothingToDo: reason = "everything selected is already backed up or queued"
+        case .nothingMatches: reason = "nothing matches the selected albums and backup settings"
+        case .allBackedUp: reason = "everything selected is already backed up"
+        case .unfinished(let standing):
+            reason = "nothing new to queue; \(standing.waiting) waiting, \(standing.failed) failed, \(standing.cancelled) cancelled"
+        case .partlyChecked: reason = "nothing new to queue, but the scan was incomplete"
         case .started, .rechecking: return outcome
         }
         DiagnosticEventLog.shared.record(
             "run",
             "\(source.rawValue) did not start: \(reason)",
-            level: outcome == .nothingToDo ? .info : .warning
+            level: outcome == .noLibraryAccess || outcome == .noAlbumsSelected ? .warning : .info
         )
         return outcome
     }
@@ -792,7 +825,7 @@ final class AutomaticBackupCoordinator: ObservableObject {
         if outcome.reachedLimit { parts.append("more to scan next window") }
         // Say why zero, rather than leaving the reader to guess.
         if outcome.accepted.isEmpty, uploaded == 0, queue.failedCount == 0 {
-            parts.append(discovery.hasMatches
+            parts.append(!discovery.sources.isEmpty
                 ? "matching items are already tracked in Activity or backup history"
                 : "no new matching items")
         }

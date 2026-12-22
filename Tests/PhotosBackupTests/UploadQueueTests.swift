@@ -1573,4 +1573,44 @@ final class UploadQueueTests: XCTestCase {
         await settle(queue) { queue.items[1].state.isWorking }
         assertAggregatesMatchRows(queue)
     }
+
+    // MARK: - Status and recovery
+
+    /// Back Up Now skips a source for several reasons, and only one of them is
+    /// that the photo is backed up.
+    func testStandingSeparatesBackedUpFromSkippedSources() async {
+        let permanent = GPMCError(kind: .malformed, message: "That item has no file to upload.")
+        let script = WorkerScript([.succeed(.uploaded(mediaKey: "KEY")), .fail(permanent)], fallback: .block)
+        let queue = makeQueue(script, maxConcurrent: 1, maxAttempts: 1)
+        let all = sources(4)
+        queue.enqueue(all)
+        await settle(queue) { queue.failedCount == 1 && queue.runningCount == 1 }
+        queue.cancel(queue.items[3].id)
+
+        XCTAssertEqual(queue.standing(of: all), .init(waiting: 1, failed: 1, cancelled: 1))
+        XCTAssertFalse(queue.standing(of: all).isBackedUp)
+        XCTAssertTrue(queue.standing(of: [all[0]]).isBackedUp)
+        XCTAssertEqual(queue.standing(of: [all[1], all[1]]).failed, 1, "overlapping albums count a photo once")
+
+        queue.clearFinished()
+        XCTAssertTrue(queue.standing(of: [all[0]]).isBackedUp, "history outlives the cleared row")
+        queue.cancelAll()
+        XCTAssertFalse(queue.standing(of: [all[2]]).isBackedUp, "stopping must not read as finishing")
+    }
+
+    func testOneResumeClearsBothAHaltAndAPause() async {
+        let full = GPMCError(kind: .storageFull, message: "The Google account is out of storage.")
+        let queue = makeQueue(WorkerScript([.fail(full)]), maxConcurrent: 1)
+        XCTAssertFalse(queue.canResume)
+        queue.enqueue(sources(3))
+        await settle(queue) { queue.haltReason != nil && queue.runningCount == 0 }
+        queue.pauseAfterCurrentUploads()
+        XCTAssertTrue(queue.canResume)
+
+        queue.resumeBackup()
+        XCTAssertNil(queue.pauseReason)
+        XCTAssertFalse(queue.canResume)
+        await settle(queue) { queue.isIdle }
+        XCTAssertEqual(queue.completedSourceCount, 3)
+    }
 }

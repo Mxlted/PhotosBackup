@@ -10,29 +10,32 @@ struct OnboardingView: View {
     @EnvironmentObject private var albums: PhotoAlbumStore
     @Environment(\.openURL) private var openURL
 
-    @State private var step = 0
+    @State private var step = OnboardingStep.welcome
     @State private var appeared = false
     @State private var showingConnect = false
+    /// Covers the moment between the sign-in window closing and the exchange
+    /// starting, when the previous account's state is still showing.
+    @State private var checkingSignIn = false
 
     private let gpmcURL = URL(string: "https://github.com/xob0t/gpmc")!
-    private let pageCount = 7
 
     var body: some View {
         ZStack {
             BackupTheme.background.ignoresSafeArea()
             VStack(spacing: 0) {
                 topBar
-                TabView(selection: $step) {
-                    welcome.tag(0)
-                    connectAccount.tag(1)
-                    connectionCheck.tag(2)
-                    permission.tag(3)
-                    chooseFolders.tag(4)
-                    connectionPreference.tag(5)
-                    complete.tag(6)
+                ZStack {
+                    switch step {
+                    case .welcome: welcome
+                    case .connect: connectAccount
+                    case .verify: connectionCheck
+                    case .photos: permission
+                    case .albums: chooseFolders
+                    case .preferences: connectionPreference
+                    case .done: complete
+                    }
                 }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .animation(.easeInOut(duration: 0.25), value: step)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .tint(BackupTheme.blue)
@@ -40,8 +43,7 @@ struct OnboardingView: View {
             AccountConnectView(
                 onCaptured: { token in
                     showingConnect = false
-                    withAnimation { step = 2 }
-                    Task { await probe.ingestWebToken(token) }
+                    checkSignIn { await probe.ingestWebToken(token) }
                 },
                 onCancel: { showingConnect = false }
             )
@@ -51,42 +53,40 @@ struct OnboardingView: View {
             appeared = true
             albums.refreshInBackground()
         }
-        .onChange(of: account.status) { status in
-            guard step == 2, status.isUsable else { return }
-            advanceAfterVerifiedConnection()
-        }
-        .onChange(of: log.steps) { _ in
-            guard step == 2 else { return }
-            advanceAfterVerifiedConnection()
+        .onChange(of: step) { _ in
+            UIAccessibility.post(notification: .screenChanged, argument: nil)
         }
     }
 
     private var topBar: some View {
         VStack(spacing: 12) {
             HStack {
-                Button { withAnimation { step -= 1 } } label: {
+                Button { if let previous = step.previous { go(to: previous) } } label: {
                     Image(systemName: "chevron.left")
                         .font(.body.weight(.semibold))
                         .frame(width: 44, height: 44)
                 }
-                .disabled(step == 0)
-                .opacity(step == 0 ? 0 : 1)
+                .disabled(step.previous == nil)
+                .opacity(step.previous == nil ? 0 : 1)
                 .accessibilityLabel("Back")
                 Spacer()
                 Text("Set up Photos Backup")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(step + 1) of \(pageCount)")
+                Text("\(step.position) of \(OnboardingStep.count)")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 44)
             }
-            ProgressView(value: Double(step + 1), total: Double(pageCount))
+            ProgressView(value: Double(step.position), total: Double(OnboardingStep.count))
                 .tint(BackupTheme.blue)
                 .accessibilityLabel("Setup progress")
-                .accessibilityValue("Step \(step + 1) of \(pageCount)")
+                .accessibilityValue("Step \(step.position) of \(OnboardingStep.count)")
         }
+        // Stays in view while the page scrolls, so like a navigation bar it
+        // stops growing before it crowds the page out.
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .padding(.horizontal, 24)
         .padding(.top, 4)
     }
@@ -101,11 +101,11 @@ struct OnboardingView: View {
                 }
             ),
             eyebrow: "Welcome",
-            title: "Your photos, backed up.",
-            message: "Keep a copy of the moments that matter in Google Photos. Choose your albums, then let Photos Backup take it from there.",
+            title: "Back up without using Google storage",
+            message: "Photos Backup copies the albums you choose to Google Photos. By default, uploads are sent so they don’t count against your Google storage.",
             primaryTitle: "Get started",
             primaryAction: next,
-            notice: "Experimental Google Photos connection. Google may change or interrupt access.",
+            notice: "This is unofficial. Google may change how storage is counted, or interrupt access, at any time.",
             credit: "Built with GPMC by xob0t"
         )
     }
@@ -121,8 +121,10 @@ struct OnboardingView: View {
                 }
             ),
             eyebrow: "Photo access",
-            title: "Your library, your choice",
-            message: "Allow photo access to choose albums and individual photos. Only the items you choose to back up are sent to Google Photos.",
+            title: photoAccessDenied ? "Photo access is off" : "Your library, your choice",
+            message: photoAccessDenied
+                ? "Photos Backup can’t see your albums. Turn on Photos access in Settings, or continue and do it later."
+                : "Allow photo access to choose albums and individual photos. Only the items you choose to back up are sent to Google Photos.",
             primaryTitle: permissionButtonTitle,
             primaryAction: {
                 Task {
@@ -136,9 +138,10 @@ struct OnboardingView: View {
                     }
                 }
             },
-            secondaryTitle: albums.authorization == .denied || albums.authorization == .restricted ? "Continue without access" : nil,
+            secondaryTitle: photoAccessDenied ? "Continue without access" : nil,
             secondaryAction: next
         )
+        .onAppear { albums.refreshInBackground() }
     }
 
     private var connectAccount: some View {
@@ -152,11 +155,21 @@ struct OnboardingView: View {
                 }
             ),
             eyebrow: "Your Google account",
-            title: "Sign in with Google",
-            message: "Choose the Google account where your backups will live. Sign in in the next window, then tap I agree.",
-            primaryTitle: "Connect Google account",
-            primaryAction: { showingConnect = true }
+            title: account.status.isUsable ? "You’re connected" : "Sign in with Google",
+            message: account.status.isUsable
+                ? "Backups will go to \(connectedAccountName)."
+                : "Choose the Google account where your backups will live. Sign in in the next window, then tap I agree.",
+            primaryTitle: account.status.isUsable ? "Continue" : "Connect Google account",
+            primaryAction: { if account.status.isUsable { next() } else { showingConnect = true } },
+            secondaryTitle: account.status.isUsable ? "Use a different account" : "Connect later",
+            secondaryAction: { if account.status.isUsable { showingConnect = true } else { next() } }
         )
+    }
+
+    /// Google sometimes leaves the address out, which is stored as "unknown".
+    private var connectedAccountName: String {
+        guard let email = account.status.email, email.contains("@") else { return "your Google account" }
+        return email
     }
 
     private var connectionCheck: some View {
@@ -167,79 +180,91 @@ struct OnboardingView: View {
                     ZStack {
                         Circle().fill(connectionTint.opacity(0.07)).frame(width: 196, height: 196)
                         Circle().stroke(connectionTint.opacity(0.18), lineWidth: 8).frame(width: 154, height: 154)
-                        if probe.running {
+                        if connection == .checking {
                             ProgressView().controlSize(.large).tint(connectionTint).scaleEffect(1.35)
                         } else {
-                            Image(systemName: connectionVerified ? "checkmark.icloud.fill" : connectionFailed ? "exclamationmark.icloud.fill" : "iphone.and.arrow.forward")
+                            Image(systemName: connectionSymbol)
                                 .font(.system(size: 72, weight: .medium)).foregroundStyle(connectionTint)
                         }
                     }
                     Spacer(minLength: 28)
-                    Text(connectionEyebrow).font(.subheadline.weight(.semibold)).foregroundStyle(connectionTint)
+                    Text(connectionEyebrow).font(.subheadline.weight(.semibold)).foregroundStyle(BackupTheme.blue)
                     Text(connectionTitle).font(.system(.largeTitle, design: .rounded).weight(.semibold)).multilineTextAlignment(.center).padding(.top, 9)
                     Text(connectionMessage).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3).padding(.top, 12)
                     Spacer(minLength: 28)
-                    if !connectionVerified {
-                        Button(probe.running ? "Checking…" : (connectionFailed ? "Try again" : "Check again")) {
-                            if connectionFailed { showingConnect = true } else { verifyConnection() }
-                        }
-                        .buttonStyle(PrimaryButtonStyle()).disabled(probe.running)
-                        if !probe.running {
-                            Button("Use a different account") { showingConnect = true }
-                                .font(.headline)
-                                .frame(minHeight: 44)
-                                .padding(.top, 8)
-                        }
-                    }
+                    connectionActions
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 8)
-                .frame(minHeight: geometry.size.height)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
             .hiddenScrollIndicators()
         }
-        .onAppear { verifyConnection() }
+    }
+
+    @ViewBuilder private var connectionActions: some View {
+        switch connection {
+        case .checking:
+            Button("Checking…") {}.buttonStyle(PrimaryButtonStyle()).disabled(true)
+        case .connected:
+            Button("Continue") { next() }.buttonStyle(PrimaryButtonStyle())
+        case .unconfirmed:
+            Button("Check again") { checkSignIn { await probe.rerunReadAccess() } }.buttonStyle(PrimaryButtonStyle())
+            secondaryButton("Sign in again") { showingConnect = true }
+        case .signInNeeded:
+            Button("Sign in with Google") { showingConnect = true }.buttonStyle(PrimaryButtonStyle())
+            secondaryButton(account.status.isUsable ? "Keep current account" : "Connect later") { next() }
+        }
+    }
+
+    private func secondaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .padding(.top, 8)
     }
 
     private var chooseFolders: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 7) {
-                Text("Your albums").font(.subheadline.weight(.semibold)).foregroundStyle(BackupTheme.blue)
-                Text("Choose your albums").font(.system(.largeTitle, design: .rounded).weight(.semibold)).multilineTextAlignment(.center)
-                Text("Pick the albums to back up. You can change these anytime.")
-                    .font(.body).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 20)
+            ScrollView {
+                VStack(spacing: 7) {
+                    Text("Your albums").font(.subheadline.weight(.semibold)).foregroundStyle(BackupTheme.blue)
+                    Text("Choose your albums").font(.system(.largeTitle, design: .rounded).weight(.semibold)).multilineTextAlignment(.center)
+                    Text("Pick the albums to back up. You can change these anytime.")
+                        .font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
 
-            Group {
                 if albums.canRead {
-                    ScrollView {
-                        LazyVStack(spacing: 10) {
-                            ForEach(albums.albums) { album in
-                                AlbumSelectionRow(album: album, isSelected: preferences.selectedAlbumIDs.contains(album.id)) {
-                                    preferences.toggle(albumID: album.id)
-                                }
-                            }
-                            if albums.isLoading {
-                                ProgressView("Loading albums…")
-                                    .padding(.vertical, 24)
-                            } else if albums.albums.isEmpty {
-                                EmptyState(symbol: "photo.on.rectangle", title: "No albums yet", message: "Add photos to your library, then choose albums from the Albums tab.")
+                    LazyVStack(spacing: 10) {
+                        ForEach(albums.albums) { album in
+                            AlbumSelectionRow(album: album, isSelected: preferences.selectedAlbumIDs.contains(album.id)) {
+                                preferences.toggle(albumID: album.id)
                             }
                         }
-                        .padding(20)
+                        if albums.isLoading {
+                            ProgressView("Loading albums…")
+                                .padding(.vertical, 24)
+                        } else if albums.albums.isEmpty {
+                            EmptyState(symbol: "photo.on.rectangle", title: "No albums yet", message: "Add photos to your library, then choose albums from the Albums tab.")
+                        }
                     }
+                    .padding(20)
                 } else {
                     EmptyState(symbol: "photo.badge.exclamationmark", title: "Photo access is off", message: "You can choose albums later after allowing photo access in Settings.")
-                    Spacer()
                 }
             }
 
             VStack(spacing: 10) {
                 Button(preferences.selectedAlbumIDs.isEmpty ? "Choose later" : "Continue") { next() }
                     .buttonStyle(PrimaryButtonStyle())
-                Text(preferences.selectedAlbumIDs.isEmpty ? "You can choose albums later" : "\(preferences.selectedAlbumIDs.count) \(preferences.selectedAlbumIDs.count == 1 ? "album" : "albums") selected")
+                Text(preferences.selectedAlbumIDs.isEmpty ? "No albums selected" : "\(preferences.selectedAlbumIDs.count) \(preferences.selectedAlbumIDs.count == 1 ? "album" : "albums") selected")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             .padding(20)
@@ -265,6 +290,8 @@ struct OnboardingView: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(option.title).font(.headline).foregroundStyle(.primary)
                                         Text(option.detail).font(.subheadline).foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.leading)
+                                            .fixedSize(horizontal: false, vertical: true)
                                     }
                                     Spacer()
                                     Image(systemName: preferences.connection == option ? "checkmark.circle.fill" : "circle")
@@ -302,14 +329,14 @@ struct OnboardingView: View {
         onboardingPage(
             artwork: AnyView(
                 ZStack {
-                    Circle().fill(Color.green.opacity(0.08)).frame(width: 196, height: 196)
-                    Image(systemName: "checkmark.icloud.fill")
-                        .font(.system(size: 86, weight: .medium))
-                        .foregroundStyle(.green)
+                    Circle().fill(completionTint.opacity(0.08)).frame(width: 196, height: 196)
+                    Image(systemName: completionSymbol)
+                        .font(.system(size: 80, weight: .medium))
+                        .foregroundStyle(completionTint)
                 }
             ),
-            eyebrow: "All set",
-            title: "You’re ready to begin",
+            eyebrow: readiness == .ready ? "All set" : "Almost done",
+            title: completionTitle,
             message: completionMessage,
             primaryTitle: "Open Photos Backup",
             primaryAction: finish
@@ -350,10 +377,7 @@ struct OnboardingView: View {
                     Spacer(minLength: 28)
                     Button(primaryTitle, action: primaryAction).buttonStyle(PrimaryButtonStyle())
                     if let secondaryTitle {
-                        Button(secondaryTitle, action: secondaryAction)
-                            .font(.headline)
-                            .frame(minHeight: 44)
-                            .padding(.top, 8)
+                        secondaryButton(secondaryTitle, action: secondaryAction)
                     }
                     if let credit {
                         Link(credit, destination: gpmcURL)
@@ -380,21 +404,55 @@ struct OnboardingView: View {
         }
     }
 
-    private var completionMessage: String {
-        guard account.status.isUsable else {
-            return "Connect your Google account from Home when you’re ready to begin."
-        }
-        let count = preferences.selectedAlbumIDs.count
-        guard count > 0 else {
-            return "Your Google account is connected. Choose albums from the Albums tab whenever you’re ready."
-        }
-        if preferences.automaticBackup {
-            return "Your Google account is connected and automatic backup is on for \(count) \(count == 1 ? "album" : "albums")."
-        }
-        return "Your Google account is connected and \(count) \(count == 1 ? "album is" : "albums are") selected. Start a backup whenever you’re ready."
+    private var photoAccessDenied: Bool {
+        albums.authorization == .denied || albums.authorization == .restricted
     }
 
-    private func next() { withAnimation { step = min(pageCount - 1, step + 1) } }
+    private var readiness: OnboardingReadiness {
+        OnboardingReadiness(accountUsable: account.status.isUsable, canReadPhotos: albums.canRead,
+                            albumCount: preferences.selectedAlbumIDs.count)
+    }
+
+    private var completionTint: Color { readiness == .ready ? .green : BackupTheme.blue }
+
+    private var completionSymbol: String {
+        switch readiness {
+        case .needsAccount: return "person.badge.key.fill"
+        case .needsPhotoAccess, .needsAlbums: return "photo.on.rectangle.angled"
+        case .ready: return "checkmark.icloud.fill"
+        }
+    }
+
+    private var completionTitle: String {
+        switch readiness {
+        case .needsAccount: return "Connect when you’re ready"
+        case .needsPhotoAccess: return "Photo access is off"
+        case .needsAlbums: return "Choose albums when you’re ready"
+        case .ready: return "You’re ready to begin"
+        }
+    }
+
+    private var completionMessage: String {
+        switch readiness {
+        case .needsAccount:
+            return "Nothing is backed up until you connect your Google account. You can do that from Home."
+        case .needsPhotoAccess:
+            return "Your Google account is connected. Allow photo access in Settings, then choose albums from the Albums tab."
+        case .needsAlbums:
+            return "Your Google account is connected, but nothing is selected yet. Choose albums from the Albums tab to back them up."
+        case .ready:
+            let count = preferences.selectedAlbumIDs.count
+            if preferences.automaticBackup {
+                return "Your Google account is connected and automatic backup is on for \(count) \(count == 1 ? "album" : "albums")."
+            }
+            return "Your Google account is connected and \(count) \(count == 1 ? "album is" : "albums are") selected. Start a backup whenever you’re ready."
+        }
+    }
+
+    private func next() { go(to: step.next) }
+    private func go(to destination: OnboardingStep) {
+        withAnimation(.easeInOut(duration: 0.25)) { step = destination }
+    }
     private func finish() { preferences.completedOnboarding = true }
 
     private func openAppSettings() {
@@ -402,61 +460,73 @@ struct OnboardingView: View {
         openURL(url)
     }
 
-    private var connectionFailed: Bool {
-        logState(ProbeLog.masterToken) == .failed || logState(ProbeLog.photosToken) == .failed || logState(ProbeLog.readAccess) == .failed
-    }
-
-    private var connectionVerified: Bool {
-        guard account.status.isUsable else { return false }
-        // A fresh handoff must pass the Photos read check. A restored account
-        // has no in-memory exchange result, so its successful credential
-        // restoration is sufficient and Settings still offers Verify.
-        return probe.lastResult == nil || logState(ProbeLog.readAccess) == .passed
+    private var connection: OnboardingConnection {
+        OnboardingConnection(checking: checkingSignIn || probe.running, accountUsable: account.status.isUsable,
+                             isNewSignIn: probe.lastResult != nil,
+                             masterToken: logState(ProbeLog.masterToken), photosToken: logState(ProbeLog.photosToken),
+                             readAccess: logState(ProbeLog.readAccess))
     }
 
     private var connectionTint: Color {
-        if connectionVerified { return .green }
-        if connectionFailed { return .orange }
-        return BackupTheme.blue
+        switch connection {
+        case .connected: return .green
+        case .unconfirmed, .signInNeeded(failed: true): return .orange
+        default: return BackupTheme.blue
+        }
+    }
+
+    private var connectionSymbol: String {
+        switch connection {
+        case .connected: return "checkmark.icloud.fill"
+        case .unconfirmed, .signInNeeded(failed: true): return "exclamationmark.icloud.fill"
+        default: return "iphone.and.arrow.forward"
+        }
     }
 
     private var connectionEyebrow: String {
-        if connectionVerified { return "Account connected" }
-        if connectionFailed { return "Connection needs attention" }
-        return probe.running ? "Connecting to Google Photos" : "Your Google account"
+        switch connection {
+        case .checking: return "Connecting to Google Photos"
+        case .connected: return "Account connected"
+        case .unconfirmed, .signInNeeded(failed: true): return "Connection needs attention"
+        case .signInNeeded: return "Your Google account"
+        }
     }
 
     private var connectionTitle: String {
-        if connectionVerified { return "You’re connected" }
-        if connectionFailed { return "Let’s try that again" }
-        return probe.running ? "Checking your account…" : "Finish connecting"
+        switch connection {
+        case .checking: return "Checking your account…"
+        case .connected: return "You’re connected"
+        case .unconfirmed: return "Couldn’t check Google Photos"
+        case .signInNeeded(let failed): return failed ? "Let’s try that again" : "Finish connecting"
+        }
     }
 
     private var connectionMessage: String {
-        if connectionVerified { return "Your Google Photos account is ready. Next, choose what you’d like to back up." }
-        if connectionFailed {
-            return "We couldn’t finish connecting to Google Photos. Try signing in again, then tap I agree."
+        switch connection {
+        case .checking: return "Making sure your account can connect to Google Photos."
+        case .connected: return "Your Google Photos account is ready. Next, choose what you’d like to back up."
+        case .unconfirmed: return "You’re signed in, but Google Photos didn’t respond as expected. Check your internet connection, then try again."
+        case .signInNeeded(let failed):
+            return failed
+                ? "We couldn’t finish connecting to Google Photos. Try signing in again, then tap I agree."
+                : "Sign in and tap I agree in the next window to finish connecting."
         }
-        return probe.running
-            ? "Making sure your account can connect to Google Photos."
-            : "Sign in and tap I agree in the next window to finish connecting."
     }
 
     private func logState(_ id: String) -> ProbeStep.State? {
-        probe.log.steps.first(where: { $0.id == id })?.state
+        log.steps.first(where: { $0.id == id })?.state
     }
 
-    private func verifyConnection() {
-        if account.status.isUsable {
-            Task { await account.verify() }
-        }
-    }
-
-    private func advanceAfterVerifiedConnection() {
-        guard connectionVerified else { return }
+    /// Show the check page while `work` runs, then move on if it succeeded.
+    private func checkSignIn(_ work: @escaping () async -> Void) {
+        checkingSignIn = true
+        go(to: .verify)
         Task {
+            await work()
+            checkingSignIn = false
+            guard connection == .connected else { return }
             try? await Task.sleep(nanoseconds: 700_000_000)
-            if step == 2, connectionVerified { withAnimation { step = 3 } }
+            if step == .verify, connection == .connected { next() }
         }
     }
 }

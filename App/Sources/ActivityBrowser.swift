@@ -23,6 +23,40 @@ enum ActivityFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Failed rows that share one reason, so a single cause reads as one problem
+/// however many files it stopped.
+struct FailureGroup: Identifiable, Equatable, Sendable {
+    let reason: String
+    var ids: [UUID] = []
+    /// Only the first few names; one cause can stop thousands of files.
+    var names: [String] = []
+    var id: String { reason }
+    static let nameLimit = 20
+
+    mutating func add(_ item: UploadItem) {
+        ids.append(item.id)
+        if names.count < Self.nameLimit { names.append(item.name) }
+    }
+
+    /// Largest group first; ties keep queue order so rows do not swap places.
+    static func grouping(_ items: [UploadItem]) -> [FailureGroup] {
+        var groups: [FailureGroup] = []
+        var positions: [String: Int] = [:]
+        for item in items {
+            guard case .failed(let reason, _) = item.state else { continue }
+            let position = positions[reason] ?? groups.count
+            if position == groups.count {
+                positions[reason] = position
+                groups.append(FailureGroup(reason: reason))
+            }
+            groups[position].add(item)
+        }
+        return groups.enumerated().sorted {
+            ($1.element.ids.count, $0.offset) < ($0.element.ids.count, $1.offset)
+        }.map(\.element)
+    }
+}
+
 /// Pure browsing operations never write to the queue. Search uses only the
 /// already-displayed local name, never identifiers or diagnostic content.
 enum ActivityQuery {
@@ -73,6 +107,7 @@ final class ActivityBrowser: ObservableObject {
     @Published private(set) var overallCount = 0
     @Published private(set) var matchingCount = 0
     @Published private(set) var failedIDs: Set<UUID> = []
+    @Published private(set) var failureGroups: [FailureGroup] = []
     private var task: Task<Void, Never>?
     private var revision = UUID()
 
@@ -81,9 +116,9 @@ final class ActivityBrowser: ObservableObject {
         let revision = UUID()
         self.revision = revision
         task = Task {
-            let work = Task.detached(priority: .userInitiated) { () -> ([UploadItem], [ActivityFilter: Int], Set<UUID>, Int)? in
+            let work = Task.detached(priority: .userInitiated) { () -> ([UploadItem], [ActivityFilter: Int], Set<UUID>, [FailureGroup], Int)? in
                 var counts: [ActivityFilter: Int] = [:]
-                var failures: Set<UUID> = []
+                var failures: [UploadItem] = []
                 var matches: [UploadItem] = []
                 let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
                 for (index, item) in items.enumerated() {
@@ -91,13 +126,13 @@ final class ActivityBrowser: ObservableObject {
                     for category in ActivityFilter.allCases where category.includes(item.state) {
                         counts[category, default: 0] += 1
                     }
-                    if ActivityFilter.failed.includes(item.state) { failures.insert(item.id) }
+                    if ActivityFilter.failed.includes(item.state) { failures.append(item) }
                     if filter.includes(item.state) && (needle.isEmpty || item.name.localizedStandardContains(needle)) {
                         matches.append(item)
                     }
                 }
                 return (ActivityQuery.visible(matches, summarized: filter == .all && needle.isEmpty, limit: limit),
-                        counts, failures, matches.count)
+                        counts, Set(failures.map(\.id)), FailureGroup.grouping(failures), matches.count)
             }
             let result = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
             guard !Task.isCancelled, revision == self.revision, let result else { return }
@@ -105,7 +140,8 @@ final class ActivityBrowser: ObservableObject {
             counts = result.1
             failedIDs = result.2
             overallCount = items.count
-            matchingCount = result.3
+            failureGroups = result.3
+            matchingCount = result.4
         }
     }
 

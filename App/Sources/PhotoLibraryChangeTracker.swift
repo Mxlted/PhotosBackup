@@ -11,6 +11,7 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
     @Published private(set) var latestManifest: BackupScopeManifest?
     private var coverageTrusted = false
     private let observesLibraryChanges: Bool
+    private var isObserving = false
 
     struct Scan {
         let sources: [MediaSource]
@@ -69,10 +70,22 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
         }
         super.init()
         latestManifest = load()?.manifest
-        if observesLibraryChanges { PHPhotoLibrary.shared().register(self) }
+        if Self.canObserve(PHPhotoLibrary.authorizationStatus(for: .readWrite)) { startObserving() }
     }
 
-    deinit { if observesLibraryChanges { PHPhotoLibrary.shared().unregisterChangeObserver(self) } }
+    /// Registering makes iOS ask for photo access if it has not been decided,
+    /// which would cover setup before it has explained why access is needed.
+    nonisolated static func canObserve(_ status: PHAuthorizationStatus) -> Bool {
+        status == .authorized || status == .limited
+    }
+
+    private func startObserving() {
+        guard observesLibraryChanges, !isObserving else { return }
+        isObserving = true
+        PHPhotoLibrary.shared().register(self)
+    }
+
+    deinit { if isObserving { PHPhotoLibrary.shared().unregisterChangeObserver(self) } }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
         Task { @MainActor [weak self] in self?.invalidateCoverage() }
@@ -124,6 +137,9 @@ final class PhotoLibraryChangeTracker: NSObject, ObservableObject, PHPhotoLibrar
         guard descriptor.canRead, descriptor.libraryRevision == libraryRevision else {
             return Scan(sources: [], scope: descriptor, fullScan: false)
         }
+        // Access may have been granted since launch. Observe before reading, so
+        // a change made during or after this scan still invalidates it.
+        startObserving()
         let stored = load()
         let canUseHistory = !forceFullScan && !requiresFullScan(for: descriptor, stored: stored)
         let oldToken = canUseHistory ? stored?.token : nil
